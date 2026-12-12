@@ -16,8 +16,8 @@ const PLUGIN_FILE: &str = "RobloxIA.lua";
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1600.0, 1000.0])
-            .with_min_inner_size([1100.0, 700.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 600.0])
             .with_title("Roblox IA"),
         ..Default::default()
     };
@@ -90,18 +90,18 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(28.0);
+        ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("Roblox").size(30.0).strong().color(VIOLET));
-            ui.label(RichText::new("IA").size(30.0).strong().color(BLUE));
+            ui.label(RichText::new("Roblox").size(22.0).strong().color(VIOLET));
+            ui.label(RichText::new("IA").size(22.0).strong().color(BLUE));
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(10.0);
             ui.label(RichText::new("Studio, piloté par l'IA").color(MUTED));
         });
-        ui.add_space(32.0);
+        ui.add_space(20.0);
 
         for (page, icon, label) in [
             (Page::Build, "⬛", "Construire"),
@@ -116,7 +116,7 @@ impl App {
 
         {
             // Pousse la carte d'état en bas du menu.
-            ui.add_space((ui.available_height() - 190.0).max(0.0));
+            ui.add_space((ui.available_height() - 140.0).max(0.0));
             let (dot, title, detail) = match (&self.server_error, self.bridge.studio_connected()) {
                 (Some(err), _) => (Color32::from_rgb(239, 68, 68), "Serveur bloqué".to_string(), err.clone()),
                 (None, Some(place)) => (Color32::from_rgb(52, 211, 153), "Studio connecté".to_string(), place),
@@ -129,7 +129,7 @@ impl App {
                 });
                 ui.label(RichText::new(detail).color(MUTED).small());
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new("Installer le plugin Studio").wrap_mode(egui::TextWrapMode::Extend).min_size(egui::vec2(ui.available_width(), 40.0))).clicked() {
+                if ui.add(egui::Button::new("Installer le plugin").wrap_mode(egui::TextWrapMode::Extend).min_size(egui::vec2(ui.available_width(), 30.0))).clicked() {
                     self.install_plugin();
                 }
             });
@@ -139,9 +139,9 @@ impl App {
     fn page_build(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Construire", "Crée une pièce dans la place ouverte.");
         card(ui, |ui| {
-            egui::Grid::new("part").num_columns(2).spacing([24.0, 16.0]).show(ui, |ui| {
+            egui::Grid::new("part").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new("Nom").color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.part_name).desired_width(320.0));
+                ui.add(egui::TextEdit::singleline(&mut self.part_name).desired_width(240.0));
                 ui.end_row();
                 ui.label(RichText::new("Couleur").color(MUTED));
                 ui.color_edit_button_rgb(&mut self.color);
@@ -237,22 +237,22 @@ impl eframe::App for App {
         }
 
         egui::SidePanel::left("nav")
-            .exact_width(300.0)
+            .exact_width(220.0)
             .resizable(false)
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(20.0, 0.0)))
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0, 0.0)))
             .show(ctx, |ui| self.sidebar(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(48.0, 0.0)))
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(32.0, 0.0)))
             .show(ctx, |ui| {
                 // Liseré dégradé violet → bleu en haut de la fenêtre.
                 let top = ui.max_rect();
                 let bar = egui::Rect::from_min_size(
-                    egui::pos2(top.left() - 48.0, top.top()),
-                    egui::vec2(top.width() + 96.0, 4.0),
+                    egui::pos2(top.left() - 32.0, top.top()),
+                    egui::vec2(top.width() + 64.0, 3.0),
                 );
                 gradient_rect(ui.painter(), bar, VIOLET, BLUE);
-                ui.add_space(40.0);
+                ui.add_space(24.0);
                 match self.page {
                     Page::Build => self.page_build(ui),
                     Page::Code => self.page_code(ui),
