@@ -104,8 +104,13 @@ impl Bridge {
 
     /// Lance le serveur local dans un thread à part.
     pub fn start_server(&self) -> Result<(), String> {
-        let server = tiny_http::Server::http(("127.0.0.1", PORT))
-            .map_err(|e| format!("Impossible d'ouvrir le port {PORT} : {e}"))?;
+        self.start_server_on(PORT)
+    }
+
+    /// Même chose sur un autre port (les tests, pour ne pas gêner l'appli ouverte).
+    pub fn start_server_on(&self, port: u16) -> Result<(), String> {
+        let server = tiny_http::Server::http(("127.0.0.1", port))
+            .map_err(|e| format!("Impossible d'ouvrir le port {port} : {e}"))?;
         let bridge = self.clone();
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
@@ -197,12 +202,15 @@ mod tests {
 }
 
 #[cfg(test)]
-mod http_test {
+pub mod http_test {
     use super::*;
     use std::io::{Read, Write};
 
-    fn call(req: &str) -> String {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    const TEST_PORT: u16 = 34990;
+
+    /// Une requête HTTP brute, comme le ferait le plugin.
+    pub fn call(port: u16, req: &str) -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.write_all(req.as_bytes()).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
@@ -212,13 +220,13 @@ mod http_test {
     #[test]
     fn poll_then_result() {
         let b = Bridge::default();
-        b.start_server().unwrap();
+        b.start_server_on(TEST_PORT).unwrap();
         b.send("ping", serde_json::json!({}));
-        let r = call("GET /poll?place=Ma%20Place HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let r = call(TEST_PORT, "GET /poll?place=Ma%20Place HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(r.contains("\"kind\":\"ping\""), "{r}");
         assert_eq!(b.studio_connected().as_deref(), Some("Ma Place"));
         let body = r#"{"id":1,"ok":true,"message":"pong"}"#;
-        call(&format!("POST /result HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        call(TEST_PORT, &format!("POST /result HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
         let res = b.take_results();
         assert_eq!(res.len(), 1);
         assert!(res[0].ok);

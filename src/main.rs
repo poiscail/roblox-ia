@@ -36,6 +36,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(App::new()))
         }),
     )
@@ -337,6 +338,9 @@ impl App {
                 }
             });
             ui.label(RichText::new(format!("IA : {} ({}). À changer dans Réglages.", self.saved.ai.model, short_host(&self.saved.ai.url))).color(MUTED).small());
+            if self.saved.ai.url.contains("pollinations") {
+                ui.label(RichText::new("L'IA gratuite sans clé ne répond qu'une fois toutes les 45 s : compte ~4 min. Une clé Groq ou Gemini gratuite va bien plus vite.").color(MUTED).small());
+            }
         });
         ui.add_space(12.0);
 
@@ -407,6 +411,7 @@ impl App {
                     for a in list {
                         card(ui, |ui| {
                             ui.horizontal(|ui| {
+                                thumb(ui, a.thumb.as_deref());
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new(&a.name).strong());
                                     let mut info = format!("par {}{}", a.creator, if a.verified { " ✔" } else { "" });
@@ -664,8 +669,23 @@ impl App {
     }
 }
 
+/// Miniature arrondie (ou case vide si Roblox n'en donne pas).
+fn thumb(ui: &mut egui::Ui, url: Option<&str>) {
+    let size = egui::vec2(56.0, 56.0);
+    match url {
+        Some(u) => {
+            ui.add(egui::Image::new(u).fit_to_exact_size(size).rounding(8.0));
+        }
+        None => {
+            let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(r, 8.0, Color32::from_rgb(34, 31, 58));
+        }
+    }
+}
+
 fn stats_row(ui: &mut egui::Ui, s: &GameStats) {
     ui.horizontal_wrapped(|ui| {
+        thumb(ui, s.icon.as_deref());
         let likes = s.like_percent().map(|p| format!("{p} %")).unwrap_or_else(|| "—".into());
         for (label, value) in [
             ("Visites", fmt_num(s.visits)),

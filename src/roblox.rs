@@ -16,6 +16,8 @@ pub struct Asset {
     pub votes: i64,
     pub free: bool,
     pub has_scripts: bool,
+    /// Adresse de la miniature (150×150).
+    pub thumb: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -30,6 +32,7 @@ pub struct GameStats {
     pub down: u64,
     pub created: String,
     pub updated: String,
+    pub icon: Option<String>,
 }
 
 impl GameStats {
@@ -67,7 +70,19 @@ pub fn search(keyword: &str, category: u32) -> Result<Vec<Asset>, String> {
         return Ok(vec![]);
     }
     let details = get(&format!("https://apis.roblox.com/toolbox-service/v1/items/details?assetIds={}", ids.join(",")))?;
-    Ok(parse_assets(&details))
+    let mut assets = parse_assets(&details);
+    // Miniatures : facultatives, la liste s'affiche même si cet appel échoue.
+    if let Ok(t) = get(&format!("https://thumbnails.roblox.com/v1/assets?assetIds={}&size=150x150&format=Png", ids.join(","))) {
+        for a in &mut assets {
+            a.thumb = thumb_for(&t, a.id);
+        }
+    }
+    Ok(assets)
+}
+
+/// URL de l'image d'un objet dans une réponse de thumbnails.roblox.com.
+pub fn thumb_for(v: &Value, id: u64) -> Option<String> {
+    v["data"].as_array()?.iter().find(|d| d["targetId"].as_u64() == Some(id))?["imageUrl"].as_str().map(str::to_string)
 }
 
 pub fn parse_assets(v: &Value) -> Vec<Asset> {
@@ -85,6 +100,7 @@ pub fn parse_assets(v: &Value) -> Vec<Asset> {
                 votes: d["voting"]["voteCount"].as_i64().unwrap_or(0),
                 free: d["fiatProduct"]["isFree"].as_bool().unwrap_or(true),
                 has_scripts: d["asset"]["hasScripts"].as_bool().unwrap_or(false),
+                thumb: None,
             })
         })
         .collect()
@@ -113,7 +129,11 @@ pub fn game_stats(id: u64) -> Result<GameStats, String> {
         .unwrap_or(id);
     let games = get(&format!("https://games.roblox.com/v1/games?universeIds={universe}"))?;
     let votes = get(&format!("https://games.roblox.com/v1/games/votes?universeIds={universe}")).unwrap_or(Value::Null);
-    parse_stats(&games, &votes).ok_or_else(|| format!("aucun jeu trouvé pour l'ID {id} (jeu privé ou ID faux ?)"))
+    let mut stats = parse_stats(&games, &votes).ok_or_else(|| format!("aucun jeu trouvé pour l'ID {id} (jeu privé ou ID faux ?)"))?;
+    if let Ok(t) = get(&format!("https://thumbnails.roblox.com/v1/games/icons?universeIds={universe}&size=150x150&format=Png")) {
+        stats.icon = thumb_for(&t, universe);
+    }
+    Ok(stats)
 }
 
 pub fn parse_stats(games: &Value, votes: &Value) -> Option<GameStats> {
@@ -130,6 +150,7 @@ pub fn parse_stats(games: &Value, votes: &Value) -> Option<GameStats> {
         down: votes["data"][0]["downVotes"].as_u64().unwrap_or(0),
         created: date("created"),
         updated: date("updated"),
+        icon: None,
     })
 }
 
@@ -175,6 +196,10 @@ mod tests {
         assert_eq!((s.visits, s.like_percent(), s.created.as_str()), (100, Some(90), "2020-04-21"));
         assert!(parse_stats(&json!({"data":[]}), &Value::Null).is_none());
 
+        let t = json!({"data":[{"targetId":7,"imageUrl":"https://x/7.png"}]});
+        assert_eq!(thumb_for(&t, 7).as_deref(), Some("https://x/7.png"));
+        assert_eq!(thumb_for(&t, 8), None);
+
         let g = parse_user_games(&json!({"data":[{"id":1,"name":"Chaos Canyon","rootPlace":{"id":14403}}]}));
         assert_eq!(g, vec![("Chaos Canyon".to_string(), 14403)]);
     }
@@ -184,9 +209,9 @@ mod tests {
     #[ignore]
     fn live_api() {
         let a = search("tree", 10).unwrap();
-        assert!(!a.is_empty());
+        assert!(a.iter().any(|a| a.thumb.is_some()));
         let s = game_stats(4924922222).unwrap();
-        assert!(s.visits > 0, "{s:?}");
+        assert!(s.visits > 0 && s.icon.is_some(), "{s:?}");
         assert!(!user_games(1).unwrap().is_empty());
     }
 }

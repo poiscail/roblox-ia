@@ -42,7 +42,7 @@ pub const PRESETS: [Preset; 4] = [
         name: "Pollinations",
         url: "https://text.pollinations.ai/openai",
         model: "openai",
-        help: "Gratuit, sans clé ni compte. Le plus simple pour commencer.",
+        help: "Gratuit, sans clé ni compte, mais limité à 1 réponse toutes les 45 s (les agents prennent ~4 min).",
     },
     Preset {
         name: "Groq",
@@ -106,7 +106,12 @@ const RULES: &str = "Règles : réponds UNIQUEMENT avec un bloc ```lua contenant
     Ce code est exécuté UNE fois dans Roblox Studio, en mode édition, depuis un plugin (loadstring). \
     Il doit créer directement les objets (Instance.new, game:GetService). \
     Pas de wait ni de boucle infinie au niveau supérieur (c'est permis dans le Source des scripts créés). \
+    Écris le Source des scripts entre [==[ et ]==] pour ne jamais casser les chaînes. \
+    N'invente pas d'API : seulement des classes, propriétés et services Roblox réels. \
     Termine par `return \"résumé court de ce qui a été créé\"`.";
+
+/// Essais par agent (le premier + les corrections).
+const MAX_TRIES: usize = 3;
 
 const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande en trois tâches précises, \
     une par agent : map (décor, terrain), ui (interface joueur), scripts (logique du jeu). \
@@ -114,7 +119,31 @@ const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande
     Mets une chaîne vide pour un agent qui n'a rien à faire.";
 
 /// Un appel à l'IA : renvoie le texte de la réponse.
+/// Les offres gratuites limitent le rythme (Pollinations : 1 réponse / 45 s) : on attend et on réessaie.
 pub fn chat(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
+    let mut tries = 0;
+    loop {
+        match chat_once(cfg, messages) {
+            Err(e) if tries < 4 && (e.starts_with("HTTP 402") || e.starts_with("HTTP 429")) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_secs(retry_after(&e) + 2));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Lit « Retry after 41s » dans le message d'erreur ; 45 s sinon.
+fn retry_after(err: &str) -> u64 {
+    err.split("Retry after ")
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(45)
+        .min(90)
+}
+
+fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let mut req = ureq::post(&cfg.url).timeout(Duration::from_secs(240));
     if !cfg.key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key.trim()));
@@ -140,6 +169,13 @@ pub fn extract_code(text: &str) -> String {
     let after = &text[start + 3..];
     let body = after.split_once('\n').map(|(_, b)| b).unwrap_or(after);
     body.split("```").next().unwrap_or(body).trim().to_string()
+}
+
+/// Vérifie la syntaxe Luau avant d'envoyer à Studio (sans connaître l'API Roblox).
+pub fn check_syntax(code: &str) -> Result<(), String> {
+    full_moon::parse(code).map(|_| ()).map_err(|errs| {
+        errs.iter().take(3).map(|e| e.to_string()).collect::<Vec<_>>().join(" ; ")
+    })
 }
 
 /// Lit le JSON du chef : une tâche (éventuellement vide) par agent, dans l'ordre de AGENTS.
@@ -174,6 +210,8 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, tx: Sender<M
     state(0, "Plan prêt");
     log(true, "Chef : plan prêt".into());
 
+    // Ce que les agents précédents ont créé, pour que les noms restent cohérents (ex. leaderstats, RemoteEvent).
+    let mut done: Vec<String> = vec![];
     for (i, (agent, task)) in AGENTS.iter().zip(tasks).enumerate() {
         let slot = i + 1;
         if task.is_empty() {
@@ -182,9 +220,10 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, tx: Sender<M
         }
         log(true, format!("{} : {task}", agent.name));
         let system = format!("{}\n{RULES}", agent.prompt);
-        let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}"))];
+        let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
+        let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))];
 
-        for attempt in 1..=2 {
+        for attempt in 1..=MAX_TRIES {
             state(slot, if attempt == 1 { "Écrit le code…" } else { "Corrige son code…" });
             let code = match chat(&cfg, &messages) {
                 Ok(t) => extract_code(&t),
@@ -195,17 +234,28 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, tx: Sender<M
                 }
             };
             let _ = tx.send(Msg::Code(slot, code.clone()));
+            // Erreur de syntaxe : on la renvoie à l'agent sans déranger Studio.
+            if let Err(e) = check_syntax(&code) {
+                log(false, format!("{} (essai {attempt}) : syntaxe Luau invalide : {e}", agent.name));
+                if attempt == MAX_TRIES {
+                    state(slot, "Échec");
+                }
+                messages.push(msg("assistant", &format!("```lua\n{code}\n```")));
+                messages.push(msg("user", &format!("Ce code a une erreur de syntaxe Luau : {e}\nCorrige et renvoie le code complet.")));
+                continue;
+            }
             state(slot, "Envoie à Studio…");
             match bridge.send_and_wait("run_code", json!({ "code": code }), 60) {
                 Some(r) if r.ok => {
                     state(slot, "Terminé");
                     log(true, format!("{} : {}", agent.name, r.message));
+                    done.push(format!("{} : {}", agent.name, r.message));
                     let _ = tx.send(Msg::StepDone(agent.step));
                     break;
                 }
                 Some(r) => {
                     log(false, format!("{} (essai {attempt}) : {}", agent.name, r.message));
-                    if attempt == 2 {
+                    if attempt == MAX_TRIES {
                         state(slot, "Échec");
                     }
                     messages.push(msg("assistant", &format!("```lua\n{code}\n```")));
@@ -235,10 +285,61 @@ mod tests {
     }
 
     #[test]
+    fn retry_delay() {
+        assert_eq!(retry_after("HTTP 402 : Free limit. Retry after 41s, or get"), 41);
+        assert_eq!(retry_after("HTTP 429 : trop vite"), 45);
+    }
+
+    #[test]
+    fn syntax_check() {
+        assert!(check_syntax("local p = Instance.new(\"Part\")\np.Parent = workspace\nreturn \"ok\"").is_ok());
+        assert!(check_syntax("local x: number = 1\nx += 1").is_ok(), "syntaxe propre à Luau");
+        assert!(check_syntax("local p = = 3").is_err());
+        assert!(check_syntax("if true then print(1)").is_err());
+    }
+
+    #[test]
     fn plan_is_parsed() {
         let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"scripts\": \"des pièces\"} ok").unwrap();
         assert_eq!(p, vec!["une île", "", "des pièces"]);
         assert!(parse_plan("pas de json").is_err());
+    }
+
+    /// Tout le trajet avec la vraie IA gratuite et un faux Studio (qui joue le plugin en HTTP
+    /// et accepte tout le code) : `cargo test live_pipeline -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_pipeline() {
+        use crate::bridge::http_test::call;
+        const PORT: u16 = 34991;
+        let bridge = Bridge::default();
+        bridge.start_server_on(PORT).unwrap();
+        std::thread::spawn(|| loop {
+            let r = call(PORT, "GET /poll?place=Faux HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            let body = r.split("\r\n\r\n").nth(1).unwrap_or("[]");
+            for c in serde_json::from_str::<Vec<Value>>(body).unwrap_or_default() {
+                let res = json!({"id": c["id"], "ok": true, "message": "code exécuté (faux Studio)"}).to_string();
+                call(PORT, &format!("POST /result HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{res}", res.len()));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = "Une plateforme avec 5 pièces à ramasser et un compteur de score".to_string();
+        run_pipeline(AiConfig::default(), req, bridge, tx);
+        let (mut steps, mut bad_syntax) = (vec![], 0);
+        for m in rx.try_iter() {
+            match m {
+                Msg::Log(ok, s) => {
+                    bad_syntax += s.contains("syntaxe") as usize;
+                    println!("{} {s}", if ok { "✓" } else { "✗" });
+                }
+                Msg::Code(i, c) => println!("----- code agent {i} ({} lignes) -----\n{c}", c.lines().count()),
+                Msg::StepDone(s) => steps.push(s),
+                _ => {}
+            }
+        }
+        println!("étapes réussies : {steps:?}, erreurs de syntaxe corrigées : {bad_syntax}");
+        assert!(!steps.is_empty());
     }
 
     /// Le chef de projet avec la vraie IA gratuite : `cargo test -- --ignored`
