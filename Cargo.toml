@@ -1,0 +1,14 @@
+[package]
+name = "roblox-ia"
+version = "0.1.0"
+edition = "2021"
+description = "Appli de bureau qui pilote Roblox Studio (étape 1 : le socle)"
+
+[dependencies]
+eframe = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = 3

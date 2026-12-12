@@ -1,0 +1,176 @@
+//! Pont local entre l'appli et le plugin Studio.
+//!
+//! Le plugin interroge `GET /poll` toutes les ~0,5 s pour récupérer les ordres en attente,
+//! puis renvoie le résultat de chaque ordre avec `POST /result`.
+//! Tout reste sur la machine : le serveur n'écoute que sur 127.0.0.1.
+
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const PORT: u16 = 34872;
+
+/// Un ordre envoyé à Studio.
+#[derive(Debug, Clone, Serialize)]
+pub struct Command {
+    pub id: u64,
+    /// "ping", "create_part" ou "run_code"
+    pub kind: String,
+    /// Paramètres libres selon le type d'ordre.
+    pub args: serde_json::Value,
+}
+
+/// Réponse du plugin pour un ordre.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommandResult {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_id: u64,
+    queue: VecDeque<Command>,
+    results: Vec<CommandResult>,
+    last_poll: Option<Instant>,
+    place_name: String,
+}
+
+/// État partagé entre l'interface et le serveur HTTP.
+#[derive(Clone, Default)]
+pub struct Bridge {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Bridge {
+    /// Met un ordre en file d'attente et renvoie son numéro.
+    pub fn send(&self, kind: &str, args: serde_json::Value) -> u64 {
+        let mut s = self.inner.lock().unwrap();
+        s.next_id += 1;
+        let id = s.next_id;
+        s.queue.push_back(Command { id, kind: kind.to_string(), args });
+        id
+    }
+
+    /// Récupère les résultats arrivés depuis le dernier appel.
+    pub fn take_results(&self) -> Vec<CommandResult> {
+        std::mem::take(&mut self.inner.lock().unwrap().results)
+    }
+
+    /// Studio est considéré connecté s'il a interrogé l'appli il y a moins de 3 s.
+    pub fn studio_connected(&self) -> Option<String> {
+        let s = self.inner.lock().unwrap();
+        match s.last_poll {
+            Some(t) if t.elapsed().as_secs_f32() < 3.0 => Some(s.place_name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Lance le serveur local dans un thread à part.
+    pub fn start_server(&self) -> Result<(), String> {
+        let server = tiny_http::Server::http(("127.0.0.1", PORT))
+            .map_err(|e| format!("Impossible d'ouvrir le port {PORT} : {e}"))?;
+        let bridge = self.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+                let response = match (req.method(), path) {
+                    (tiny_http::Method::Get, "/poll") => {
+                        let mut s = bridge.inner.lock().unwrap();
+                        s.last_poll = Some(Instant::now());
+                        if let Some(name) = query.strip_prefix("place=") {
+                            s.place_name = decode(name);
+                        }
+                        let cmds: Vec<Command> = s.queue.drain(..).collect();
+                        serde_json::to_string(&cmds).unwrap_or_else(|_| "[]".into())
+                    }
+                    (tiny_http::Method::Post, "/result") => {
+                        let mut body = String::new();
+                        let _ = req.as_reader().read_to_string(&mut body);
+                        if let Ok(r) = serde_json::from_str::<CommandResult>(&body) {
+                            bridge.inner.lock().unwrap().results.push(r);
+                        }
+                        "{}".to_string()
+                    }
+                    _ => "{\"error\":\"inconnu\"}".to_string(),
+                };
+                let header = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = req.respond(tiny_http::Response::from_string(response).with_header(header));
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Décodage minimal des %XX envoyés par HttpService:UrlEncode.
+fn decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or(()) {
+                    Ok(b) => { out.push(b); i += 3; }
+                    Err(_) => { out.push(b'%'); i += 1; }
+                }
+            }
+            b'+' => { out.push(b' '); i += 1; }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_works() {
+        assert_eq!(decode("Ma%20Place"), "Ma Place");
+        assert_eq!(decode("%C3%A9t%C3%A9"), "été");
+        assert_eq!(decode("abc%2"), "abc%2");
+    }
+
+    #[test]
+    fn queue_and_ids() {
+        let b = Bridge::default();
+        assert_eq!(b.send("ping", serde_json::json!({})), 1);
+        assert_eq!(b.send("ping", serde_json::json!({})), 2);
+        assert!(b.studio_connected().is_none());
+    }
+}
+
+#[cfg(test)]
+mod http_test {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn call(req: &str) -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn poll_then_result() {
+        let b = Bridge::default();
+        b.start_server().unwrap();
+        b.send("ping", serde_json::json!({}));
+        let r = call("GET /poll?place=Ma%20Place HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(r.contains("\"kind\":\"ping\""), "{r}");
+        assert_eq!(b.studio_connected().as_deref(), Some("Ma Place"));
+        let body = r#"{"id":1,"ok":true,"message":"pong"}"#;
+        call(&format!("POST /result HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        let res = b.take_results();
+        assert_eq!(res.len(), 1);
+        assert!(res[0].ok);
+    }
+}
