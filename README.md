@@ -1,4 +1,4 @@
-﻿# Roblox IA
+# Roblox IA
 
 Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directement dans Studio.
 
