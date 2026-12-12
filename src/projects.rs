@@ -37,6 +37,9 @@ pub struct Saved {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub current: usize,
+    /// Pour importer ses jeux publiés.
+    #[serde(default)]
+    pub roblox_user_id: String,
 }
 
 fn path() -> Option<std::path::PathBuf> {

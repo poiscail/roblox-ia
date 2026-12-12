@@ -90,6 +90,21 @@ pub fn parse_assets(v: &Value) -> Vec<Asset> {
         .collect()
 }
 
+/// Jeux publics d'un utilisateur Roblox : (nom, ID de place).
+pub fn user_games(user_id: u64) -> Result<Vec<(String, u64)>, String> {
+    let v = get(&format!("https://games.roblox.com/v2/users/{user_id}/games?limit=50&sortOrder=Asc"))?;
+    Ok(parse_user_games(&v))
+}
+
+pub fn parse_user_games(v: &Value) -> Vec<(String, u64)> {
+    v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| Some((g["name"].as_str()?.to_string(), g["rootPlace"]["id"].as_u64()?)))
+        .collect()
+}
+
 /// `id` peut être un ID de place (celui de l'URL du jeu) ou un ID d'univers.
 pub fn game_stats(id: u64) -> Result<GameStats, String> {
     let universe = get(&format!("https://apis.roblox.com/universes/v1/places/{id}/universe"))
@@ -159,6 +174,9 @@ mod tests {
         .unwrap();
         assert_eq!((s.visits, s.like_percent(), s.created.as_str()), (100, Some(90), "2020-04-21"));
         assert!(parse_stats(&json!({"data":[]}), &Value::Null).is_none());
+
+        let g = parse_user_games(&json!({"data":[{"id":1,"name":"Chaos Canyon","rootPlace":{"id":14403}}]}));
+        assert_eq!(g, vec![("Chaos Canyon".to_string(), 14403)]);
     }
 
     /// En vrai sur internet : `cargo test -- --ignored`
@@ -169,5 +187,6 @@ mod tests {
         assert!(!a.is_empty());
         let s = game_stats(4924922222).unwrap();
         assert!(s.visits > 0, "{s:?}");
+        assert!(!user_games(1).unwrap().is_empty());
     }
 }

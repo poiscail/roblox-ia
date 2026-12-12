@@ -52,6 +52,7 @@ pub enum Msg {
     PipelineEnd,
     Catalog(Result<Vec<Asset>, String>),
     Stats(usize, Result<GameStats, String>),
+    Imported(Result<Vec<(String, u64)>, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -86,6 +87,10 @@ struct App {
     catalog_busy: bool,
     // Jeux
     new_project: String,
+    /// Compte d'objets de la place ouverte, renvoyé par l'ordre « stats » du plugin.
+    place: Option<serde_json::Value>,
+    place_order: u64,
+    was_connected: bool,
     // Construire / code
     part_name: String,
     color: [f32; 3],
@@ -124,6 +129,9 @@ impl App {
             catalog: None,
             catalog_busy: false,
             new_project: String::new(),
+            place: None,
+            place_order: 0,
+            was_connected: false,
             part_name: "PartIA".into(),
             color: [0.55, 0.36, 0.96],
             size: [8.0, 1.0, 8.0],
@@ -163,6 +171,21 @@ impl App {
                 if let Some(p) = self.saved.projects.get_mut(i) {
                     p.stats = Some(r);
                 }
+            }
+            Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
+            Msg::Imported(Ok(games)) => {
+                let mut added = 0;
+                for (name, place) in games {
+                    if !self.saved.projects.iter().any(|p| p.roblox_id.trim() == place.to_string()) {
+                        let mut p = Project::new(&name);
+                        p.roblox_id = place.to_string();
+                        p.steps[4] = true;
+                        self.saved.projects.push(p);
+                        added += 1;
+                    }
+                }
+                self.info(format!("Import : {added} jeu(x) ajouté(s)."));
+                self.refresh_all_stats();
             }
         }
     }
@@ -210,6 +233,30 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Stats(i, roblox::game_stats(id)));
         });
+    }
+
+    fn ask_place_stats(&mut self) {
+        self.place_order = self.bridge.send("stats", json!({}));
+    }
+
+    /// Coche les étapes que la place ouverte a déjà commencées (sans jamais décocher).
+    fn apply_place(&mut self, v: serde_json::Value) {
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        let (parts, guis, scripts, place_id) = (n("parts"), n("guis"), n("scripts"), n("placeId"));
+        let mut fill_id = false;
+        if let Some(p) = self.current_project() {
+            p.steps[0] |= parts > 10;
+            p.steps[1] |= guis > 0;
+            p.steps[2] |= scripts > 0;
+            if place_id > 0 && p.roblox_id.trim().is_empty() {
+                p.roblox_id = place_id.to_string();
+                fill_id = true;
+            }
+        }
+        if fill_id {
+            self.refresh_stats(self.saved.current);
+        }
+        self.place = Some(v);
     }
 
     fn refresh_all_stats(&mut self) {
@@ -406,6 +453,34 @@ impl App {
                 self.refresh_all_stats();
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ton ID utilisateur Roblox").color(MUTED));
+            ui.add(egui::TextEdit::singleline(&mut self.saved.roblox_user_id).desired_width(140.0).hint_text("dans l'URL de ton profil"));
+            if secondary_button(ui, "Importer mes jeux publiés").clicked() {
+                match self.saved.roblox_user_id.trim().parse::<u64>() {
+                    Ok(id) => {
+                        let tx = self.tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Msg::Imported(roblox::user_games(id)));
+                        });
+                    }
+                    Err(_) => self.log.push((false, "Import : l'ID utilisateur doit être un nombre.".into())),
+                }
+            }
+        });
+        if let Some(v) = &self.place {
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            ui.label(
+                RichText::new(format!(
+                    "Place ouverte dans Studio « {} » : {} pièces · {} scripts · {} interfaces",
+                    v["place"].as_str().unwrap_or("?"),
+                    n("parts"),
+                    n("scripts"),
+                    n("guis")
+                ))
+                .color(BLUE),
+            );
+        }
         ui.add_space(8.0);
 
         let mut delete = None;
@@ -649,12 +724,32 @@ impl eframe::App for App {
         // Rafraîchit l'écran régulièrement pour voir les réponses de Studio et des agents.
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
 
+        let connected = self.bridge.studio_connected().is_some();
+        if connected && !self.was_connected {
+            self.ask_place_stats();
+        }
+        self.was_connected = connected;
+
+        let mut changed = false;
         for r in self.bridge.take_results() {
+            if r.id == self.place_order {
+                match serde_json::from_str(&r.message) {
+                    Ok(v) if r.ok => self.apply_place(v),
+                    _ => self.log.push((false, format!("Stats de la place : {}", r.message))),
+                }
+                continue;
+            }
+            changed |= r.ok;
             let status = if r.ok { "OK" } else { "ERREUR" };
             self.log.push((r.ok, format!("Ordre #{} : {status} {}", r.id, r.message)));
         }
         while let Ok(m) = self.rx.try_recv() {
+            // Un agent a fini une étape : on recompte la place.
+            changed |= matches!(m, Msg::StepDone(_) | Msg::PipelineEnd);
             self.handle(m);
+        }
+        if changed && connected {
+            self.ask_place_stats();
         }
 
         egui::SidePanel::left("nav")

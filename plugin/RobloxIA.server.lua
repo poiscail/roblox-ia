@@ -73,6 +73,31 @@ handlers.insert_asset = function(args)
 	return "inséré : " .. table.concat(names, ", ")
 end
 
+-- Où en est la place : nombre de pièces, scripts et interfaces.
+handlers.stats = function(_args)
+	local function count(root: Instance, class: string): number
+		local n = 0
+		for _, d in root:GetDescendants() do
+			if d:IsA(class) then
+				n += 1
+			end
+		end
+		return n
+	end
+	local scripts = 0
+	for _, name in { "Workspace", "ServerScriptService", "StarterGui", "StarterPlayer", "ReplicatedStorage", "ServerStorage" } do
+		scripts += count(game:GetService(name), "LuaSourceContainer")
+	end
+	return HttpService:JSONEncode({
+		place = game.Name,
+		placeId = game.PlaceId,
+		gameId = game.GameId,
+		parts = count(workspace, "BasePart"),
+		scripts = scripts,
+		guis = count(game:GetService("StarterGui"), "ScreenGui"),
+	})
+end
+
 handlers.run_code = function(args)
 	local fn, compileErr = loadstring(tostring(args.code or ""))
 	if not fn then
