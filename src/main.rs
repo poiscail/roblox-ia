@@ -54,8 +54,12 @@ pub enum Msg {
     StepDone(usize),
     PipelineEnd,
     Catalog(Result<Vec<Asset>, String>),
-    Stats(usize, Result<GameStats, String>),
+    /// (position du projet, ID Roblox demandé, résultat) : l'ID évite de ranger sur le mauvais projet.
+    Stats(usize, String, Result<GameStats, String>),
     Imported(Result<Vec<(String, u64)>, String>),
+    /// Plan du chef, à relire et modifier avant de construire.
+    Plan(Vec<String>),
+    Analytics(usize, u64, Result<Vec<roblox::Series>, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -83,6 +87,11 @@ struct App {
     agents_busy: bool,
     agent_state: [String; 4],
     agent_code: [String; 4],
+    /// Montrer le plan du chef avant de construire.
+    plan_first: bool,
+    /// Projet visé par la construction en cours (fixé au lancement).
+    run_project: usize,
+    plan: Option<Vec<String>>,
     // Catalogue
     query: String,
     category: usize,
@@ -105,14 +114,21 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let bridge = Bridge::default();
+        let saved = Saved::load();
+        let bridge = Bridge::with_token(saved.bridge_token.clone());
         let server_error = bridge.start_server().err();
         let mut log = vec![];
         if server_error.is_none() {
             log.push((true, format!("Serveur local prêt sur 127.0.0.1:{}", bridge::PORT)));
         }
+        // Plugin déjà installé mais ancien (ou sans le bon jeton) : on le met à jour tout seul.
+        if let Some(path) = plugins_dir().map(|d| d.join(PLUGIN_FILE)) {
+            let fresh = plugin_source(&saved.bridge_token);
+            if path.exists() && std::fs::read_to_string(&path).ok().as_deref() != Some(fresh.as_str()) && std::fs::write(&path, fresh).is_ok() {
+                log.push((true, "Plugin Studio mis à jour : redémarre Studio s'il est ouvert.".into()));
+            }
+        }
         let (tx, rx) = channel();
-        let saved = Saved::load();
         let last_saved = saved.to_json();
         let mut app = Self {
             bridge,
@@ -127,6 +143,9 @@ impl App {
             agents_busy: false,
             agent_state: Default::default(),
             agent_code: Default::default(),
+            plan_first: true,
+            run_project: 0,
+            plan: None,
             query: String::new(),
             category: 0,
             catalog: None,
@@ -161,17 +180,26 @@ impl App {
             Msg::Agent(i, s) => self.agent_state[i] = s,
             Msg::Code(i, c) => self.agent_code[i] = c,
             Msg::StepDone(step) => {
-                if let Some(p) = self.current_project() {
+                if let Some(p) = self.saved.projects.get_mut(self.run_project) {
                     p.steps[step] = true;
                 }
             }
             Msg::PipelineEnd => self.agents_busy = false,
+            Msg::Analytics(i, universe, r) => {
+                if let Some(p) = self.saved.projects.get_mut(i).filter(|p| matches!(&p.stats, Some(Ok(s)) if s.universe_id == universe)) {
+                    p.analytics = Some(r);
+                }
+            }
+            Msg::Plan(p) => {
+                self.plan = Some(p);
+                self.agents_busy = false;
+            }
             Msg::Catalog(r) => {
                 self.catalog = Some(r);
                 self.catalog_busy = false;
             }
-            Msg::Stats(i, r) => {
-                if let Some(p) = self.saved.projects.get_mut(i) {
+            Msg::Stats(i, id, r) => {
+                if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.roblox_id.trim() == id) {
                     p.stats = Some(r);
                 }
             }
@@ -199,7 +227,7 @@ impl App {
             return;
         };
         let path = dir.join(PLUGIN_FILE);
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, PLUGIN_SOURCE)) {
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, plugin_source(&self.saved.bridge_token))) {
             Ok(_) => self.info(format!("Plugin installé : {}. Redémarre Studio s'il était ouvert.", path.display())),
             Err(e) => self.log.push((false, format!("Échec de l'installation du plugin : {e}"))),
         }
@@ -212,23 +240,32 @@ impl App {
             return;
         }
         self.agents_busy = true;
+        self.run_project = self.saved.current;
         self.agent_state = Default::default();
         self.agent_code = Default::default();
+        self.plan = None;
+        let (cfg, req, bridge, tx) = (self.saved.ai.clone(), self.request.clone(), self.bridge.clone(), self.tx.clone());
+        let plan_first = self.plan_first;
+        std::thread::spawn(move || {
+            if plan_first {
+                if let Some(p) = ai::make_plan(&cfg, &req, &tx) {
+                    let _ = tx.send(Msg::Plan(p));
+                }
+            } else {
+                let mcp = connect_studio(&tx);
+                ai::run_pipeline(cfg, req, bridge, mcp, tx)
+            }
+        });
+    }
+
+    /// Construit avec le plan relu par l'utilisateur.
+    fn build_plan(&mut self, tasks: Vec<String>) {
+        self.agents_busy = true;
+        self.run_project = self.saved.current;
         let (cfg, req, bridge, tx) = (self.saved.ai.clone(), self.request.clone(), self.bridge.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            // Le serveur MCP officiel de Studio d'abord ; le plugin maison sinon.
-            let mcp = match mcp::bat_path().map(|_| mcp::Mcp::connect_official()) {
-                Some(Ok(m)) => {
-                    let _ = tx.send(Msg::Log(true, format!("Mode MCP officiel de Studio{}", if m.can_playtest() { " (avec test du jeu)" } else { "" })));
-                    Some(m)
-                }
-                Some(Err(e)) => {
-                    let _ = tx.send(Msg::Log(false, format!("MCP de Studio indisponible ({e}) : plugin maison utilisé")));
-                    None
-                }
-                None => None,
-            };
-            ai::run_pipeline(cfg, req, bridge, mcp, tx)
+            let mcp = connect_studio(&tx);
+            ai::build(cfg, req, tasks, bridge, mcp, tx)
         });
     }
 
@@ -246,9 +283,9 @@ impl App {
             p.stats = None;
             return;
         };
-        let tx = self.tx.clone();
+        let (tx, key) = (self.tx.clone(), p.roblox_id.trim().to_string());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Stats(i, roblox::game_stats(id)));
+            let _ = tx.send(Msg::Stats(i, key, roblox::game_stats(id)));
         });
     }
 
@@ -342,10 +379,13 @@ impl App {
                 ui.label(RichText::new("Projet").color(MUTED));
                 let names: Vec<String> = self.saved.projects.iter().map(|p| p.name.clone()).collect();
                 let current = names.get(self.saved.current).cloned().unwrap_or_default();
-                egui::ComboBox::from_id_salt("projet").selected_text(current).show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut self.saved.current, i, n);
-                    }
+                // Pas de changement de projet pendant que les agents travaillent.
+                ui.add_enabled_ui(!self.agents_busy, |ui| {
+                    egui::ComboBox::from_id_salt("projet").selected_text(current).show_ui(ui, |ui| {
+                        for (i, n) in names.iter().enumerate() {
+                            ui.selectable_value(&mut self.saved.current, i, n);
+                        }
+                    });
                 });
                 ui.add_space(12.0);
                 if self.agents_busy {
@@ -354,6 +394,7 @@ impl App {
                 } else if primary_button(ui, "Lancer les agents").clicked() {
                     self.start_agents();
                 }
+                ui.checkbox(&mut self.plan_first, "Voir le plan avant de construire");
             });
             ui.label(RichText::new(format!("IA : {} ({}). À changer dans Réglages.", self.saved.ai.model, short_host(&self.saved.ai.url))).color(MUTED).small());
             if self.saved.ai.url.contains("pollinations") {
@@ -361,6 +402,41 @@ impl App {
             }
         });
         ui.add_space(12.0);
+
+        // Mode Plan : chaque tâche du chef se modifie, se vide (agent sauté) ou se remplit.
+        let mut go = None;
+        if let Some(plan) = &mut self.plan {
+            card(ui, |ui| {
+                ui.label(RichText::new("Plan du chef : modifie, vide ou ajoute une tâche, puis construis.").strong());
+                egui::Grid::new("plan").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
+                    for (agent, task) in ai::AGENTS.iter().zip(plan.iter_mut()) {
+                        ui.label(RichText::new(agent.name).color(VIOLET).strong());
+                        ui.add(egui::TextEdit::multiline(task).desired_rows(2).desired_width(ui.available_width() - 90.0).hint_text("vide = cet agent ne fait rien"));
+                        if ui.small_button("Vider").clicked() {
+                            task.clear();
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Construire").clicked() {
+                        go = Some(Some(plan.clone()));
+                    }
+                    if secondary_button(ui, "Annuler").clicked() {
+                        go = Some(None);
+                    }
+                });
+            });
+            ui.add_space(12.0);
+        }
+        match go {
+            Some(Some(tasks)) => {
+                self.plan = None;
+                self.build_plan(tasks);
+            }
+            Some(None) => self.plan = None,
+            None => {}
+        }
 
         let names = ["Chef de projet", ai::AGENTS[0].name, ai::AGENTS[1].name, ai::AGENTS[2].name];
         let roles = ["Découpe la demande", "Décor et terrain", "Interface joueur", "Logique du jeu"];
@@ -508,6 +584,8 @@ impl App {
 
         let mut delete = None;
         let mut refresh = None;
+        let mut deep = None;
+        let has_key = !self.saved.analytics_key.trim().is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (i, p) in self.saved.projects.iter_mut().enumerate() {
                 card(ui, |ui| {
@@ -544,7 +622,25 @@ impl App {
                         Some(Err(e)) => {
                             ui.label(RichText::new(e).color(RED).small());
                         }
-                        Some(Ok(s)) => stats_row(ui, s),
+                        Some(Ok(s)) => {
+                            stats_row(ui, s);
+                            ui.horizontal(|ui| {
+                                if has_key {
+                                    if ui.small_button("Stats avancées (30 jours)").clicked() {
+                                        deep = Some((i, s.universe_id));
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Joueurs par jour, rétention et revenus : ajoute une clé Analytics dans Réglages.").color(MUTED).small());
+                                }
+                            });
+                            match &p.analytics {
+                                None => {}
+                                Some(Err(e)) => {
+                                    ui.label(RichText::new(format!("Stats avancées : {e}")).color(RED).small());
+                                }
+                                Some(Ok(series)) => analytics_view(ui, i, series),
+                            }
+                        }
                     }
                     ui.add(egui::TextEdit::singleline(&mut p.notes).desired_width(f32::INFINITY).hint_text("Notes : prochaine chose à faire…"));
                 });
@@ -554,62 +650,113 @@ impl App {
         if let Some(i) = refresh {
             self.refresh_stats(i);
         }
+        if let Some((i, universe)) = deep {
+            let (key, tx) = (self.saved.analytics_key.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let r = roblox::METRICS.iter().map(|(m, _)| roblox::analytics(&key, universe, m, 30)).collect();
+                let _ = tx.send(Msg::Analytics(i, universe, r));
+            });
+        }
         if let Some(i) = delete {
             self.saved.projects.remove(i);
-            // Les stats en vol visent des index décalés : on les relance.
-            if self.saved.current >= self.saved.projects.len() {
+            // Le projet actuel garde le même jeu même si sa position recule.
+            if i < self.saved.current {
+                self.saved.current -= 1;
+            } else if self.saved.current >= self.saved.projects.len() {
                 self.saved.current = 0;
             }
             self.refresh_all_stats();
         }
     }
 
-    fn page_settings(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, "Réglages", "L'IA utilisée par les agents. Toutes ces options sont gratuites.");
-        card(ui, |ui| {
-            ui.label(RichText::new("Choix rapide").color(MUTED));
-            ui.horizontal_wrapped(|ui| {
-                for p in &ai::PRESETS {
-                    if secondary_button(ui, p.name).on_hover_text(p.help).clicked() {
-                        let key = std::mem::take(&mut self.saved.ai.key);
-                        self.saved.ai = p.config();
-                        // Garde la clé si on reste sur un service qui en demande une.
-                        if p.name != "Pollinations" && p.name != "Ollama" {
-                            self.saved.ai.key = key;
-                        }
-                    }
-                }
+    /// Teste une seule IA (sans bascule), résultat dans le journal.
+    fn test_ai(&mut self, name: String, cfg: ai::AiConfig) {
+        let tx = self.tx.clone();
+        self.info(format!("Test de {name} en cours…"));
+        std::thread::spawn(move || {
+            let r = ai::chat_once(&cfg, &[json!({"role": "user", "content": "Réponds juste : OK, je suis prêt."})]);
+            let _ = tx.send(match r {
+                Ok(t) => Msg::Log(true, format!("{name} OK : {}", t.trim())),
+                Err(e) => Msg::Log(false, format!("{name} en erreur : {e}")),
             });
-            for p in &ai::PRESETS {
-                ui.label(RichText::new(format!("{} : {}", p.name, p.help)).color(MUTED).small());
-            }
-            ui.add_space(8.0);
-            egui::Grid::new("ai").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-                ui.label(RichText::new("Adresse").color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.saved.ai.url).desired_width(520.0));
-                ui.end_row();
-                ui.label(RichText::new("Modèle").color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.saved.ai.model).desired_width(260.0));
-                ui.end_row();
-                ui.label(RichText::new("Clé API").color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.saved.ai.key).password(true).desired_width(360.0).hint_text("vide si pas besoin"));
-                ui.end_row();
-            });
-            ui.add_space(8.0);
-            if primary_button(ui, "Tester l'IA").clicked() {
-                let (cfg, tx) = (self.saved.ai.clone(), self.tx.clone());
-                self.info("Test de l'IA en cours…".into());
-                std::thread::spawn(move || {
-                    let r = ai::chat(&cfg, &[json!({"role": "user", "content": "Réponds juste : OK, je suis prêt."})]);
-                    let _ = tx.send(match r {
-                        Ok(t) => Msg::Log(true, format!("IA OK : {}", t.trim())),
-                        Err(e) => Msg::Log(false, format!("IA en erreur : {e}")),
-                    });
-                });
-                self.page = Page::Log;
-            }
-            ui.label(RichText::new("La clé reste sur ce PC (%APPDATA%\\RobloxIA\\donnees.json).").color(MUTED).small());
         });
+        self.page = Page::Log;
+    }
+
+    fn page_settings(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Réglages", "Les IA des agents. Si celle choisie échoue, l'appli bascule toute seule sur les autres qui ont une clé.");
+        let mut test = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                egui::Grid::new("presets").num_columns(4).spacing([14.0, 10.0]).show(ui, |ui| {
+                    for p in &ai::PRESETS {
+                        let used = self.saved.ai.url == p.url;
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(p.name).strong().color(if used { VIOLET } else { TEXT }));
+                            ui.label(RichText::new(p.help).color(MUTED).small());
+                        });
+                        if p.needs_key {
+                            let key = self.saved.ai.keys.entry(p.name.to_string()).or_default();
+                            ui.add(egui::TextEdit::singleline(key).password(true).desired_width(220.0).hint_text("clé API"));
+                        } else {
+                            ui.label(RichText::new("pas de clé").color(MUTED).small());
+                        }
+                        if used {
+                            ui.label(RichText::new("utilisée").color(VIOLET).small());
+                        } else if secondary_button(ui, "Utiliser").clicked() {
+                            let keys = std::mem::take(&mut self.saved.ai.keys);
+                            self.saved.ai = ai::AiConfig { keys, ..p.config() };
+                        }
+                        if ui.small_button("Tester").clicked() {
+                            let key = self.saved.ai.keys.get(p.name).cloned().unwrap_or_default();
+                            test = Some((p.name.to_string(), ai::AiConfig { key, ..p.config() }));
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("IA personnalisée (toute adresse au format OpenAI)").strong());
+                egui::Grid::new("ai").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Adresse").color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.url).desired_width(520.0));
+                    ui.end_row();
+                    ui.label(RichText::new("Modèle").color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.model).desired_width(260.0));
+                    ui.end_row();
+                    ui.label(RichText::new("Clé API").color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.key).password(true).desired_width(360.0).hint_text("vide = clé de la liste ci-dessus"));
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                if primary_button(ui, "Tester avec bascule").clicked() {
+                    let (cfg, tx) = (self.saved.ai.clone(), self.tx.clone());
+                    self.info("Test de l'IA (avec bascule) en cours…".into());
+                    std::thread::spawn(move || {
+                        let r = ai::chat(&cfg, &[json!({"role": "user", "content": "Réponds juste : OK, je suis prêt."})]);
+                        let _ = tx.send(match r {
+                            Ok(t) => Msg::Log(true, format!("IA OK : {}", t.trim())),
+                            Err(e) => Msg::Log(false, format!("IA en erreur : {e}")),
+                        });
+                    });
+                    self.page = Page::Log;
+                }
+                ui.label(RichText::new("Les clés restent sur ce PC (%APPDATA%\\RobloxIA\\donnees.json).").color(MUTED).small());
+            });
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Stats avancées Roblox (joueurs par jour, rétention, revenus)").strong());
+                ui.label(RichText::new("1. Ouvre la page des clés API Roblox (lien ci-dessous) et crée une clé.").color(MUTED).small());
+                ui.label(RichText::new("2. Dans « Access Permissions », ajoute « universe-analytics », choisis ton jeu et coche universe.analytics:read.").color(MUTED).small());
+                ui.label(RichText::new("3. Colle la clé ici, puis « Stats avancées » dans Mes jeux.").color(MUTED).small());
+                ui.hyperlink_to("Créer une clé API Roblox", "https://create.roblox.com/dashboard/credentials");
+                ui.add(egui::TextEdit::singleline(&mut self.saved.analytics_key).password(true).desired_width(420.0).hint_text("clé API Open Cloud"));
+            });
+        });
+        if let Some((name, cfg)) = test {
+            self.test_ai(name, cfg);
+        }
     }
 
     fn page_build(&mut self, ui: &mut egui::Ui) {
@@ -687,6 +834,62 @@ impl App {
     }
 }
 
+/// Le plugin avec le jeton secret de ce PC.
+fn plugin_source(token: &str) -> String {
+    PLUGIN_SOURCE.replace("__ROBLOXIA_TOKEN__", token)
+}
+
+/// Le serveur MCP officiel de Studio d'abord ; le plugin maison sinon.
+fn connect_studio(tx: &Sender<Msg>) -> Option<mcp::Mcp> {
+    match mcp::bat_path().map(|_| mcp::Mcp::connect_official()) {
+        Some(Ok(m)) => {
+            let _ = tx.send(Msg::Log(true, format!("Mode MCP officiel de Studio{}", if m.can_playtest() { " (avec test du jeu)" } else { "" })));
+            Some(m)
+        }
+        Some(Err(e)) => {
+            let _ = tx.send(Msg::Log(false, format!("MCP de Studio indisponible ({e}) : plugin maison utilisé")));
+            None
+        }
+        None => None,
+    }
+}
+
+/// Stats avancées : chiffres clés + courbe des joueurs par jour.
+fn analytics_view(ui: &mut egui::Ui, i: usize, series: &[roblox::Series]) {
+    let avg = |s: &roblox::Series| if s.is_empty() { None } else { Some(s.iter().map(|p| p.1).sum::<f64>() / s.len() as f64) };
+    // La rétention peut arriver en fraction (0,25) ou en pourcentage (25).
+    let pct = |v: f64| if v <= 1.0 { v * 100.0 } else { v };
+    let get = |k: usize| series.get(k).cloned().unwrap_or_default();
+    let (dau, d1, d7, rev) = (get(0), get(1), get(2), get(3));
+    ui.horizontal_wrapped(|ui| {
+        let tiles = [
+            ("Joueurs hier", dau.last().map(|p| fmt_num(p.1 as u64)).unwrap_or("—".into())),
+            ("Moyenne / jour", avg(&dau).map(|v| fmt_num(v as u64)).unwrap_or("—".into())),
+            ("Reviennent J+1", avg(&d1).map(|v| format!("{:.0} %", pct(v))).unwrap_or("—".into())),
+            ("Reviennent J+7", avg(&d7).map(|v| format!("{:.0} %", pct(v))).unwrap_or("—".into())),
+            ("Robux (30 j)", if rev.is_empty() { "—".into() } else { fmt_num(rev.iter().map(|p| p.1).sum::<f64>() as u64) }),
+        ];
+        for (label, value) in tiles {
+            egui::Frame::none().fill(Color32::from_rgb(30, 27, 52)).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(label).color(MUTED).small());
+                    ui.label(RichText::new(value).strong().color(VIOLET));
+                });
+            });
+        }
+    });
+    if dau.len() > 1 {
+        let points: egui_plot::PlotPoints = dau.iter().enumerate().map(|(x, p)| [x as f64, p.1]).collect();
+        egui_plot::Plot::new(("dau", i))
+            .height(140.0)
+            .allow_drag(false)
+            .allow_zoom(false)
+            .allow_scroll(false)
+            .show_axes([false, true])
+            .show(ui, |plot| plot.line(egui_plot::Line::new(points).color(BLUE).name("Joueurs par jour")));
+    }
+}
+
 /// Miniature arrondie (ou case vide si Roblox n'en donne pas).
 fn thumb(ui: &mut egui::Ui, url: Option<&str>) {
     let size = egui::vec2(56.0, 56.0);
@@ -738,7 +941,7 @@ fn progress_bar(ui: &mut egui::Ui, fraction: f32) {
     ui.label(RichText::new(format!("{:.0} % terminé", fraction * 100.0)).color(MUTED).small());
 }
 
-fn short_host(url: &str) -> &str {
+pub fn short_host(url: &str) -> &str {
     url.split("//").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url)
 }
 

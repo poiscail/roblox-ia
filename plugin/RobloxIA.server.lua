@@ -12,6 +12,8 @@ if RunService:IsRunning() then
 end
 
 local BASE_URL = "http://127.0.0.1:34872"
+-- Jeton secret écrit par l'appli à l'installation : sans lui, le serveur local refuse tout.
+local HEADERS = { ["X-RobloxIA-Token"] = "__ROBLOXIA_TOKEN__" }
 local POLL_DELAY = 0.5
 
 local toolbar = plugin:CreateToolbar("Roblox IA")
@@ -126,7 +128,9 @@ local function runCommand(cmd: any)
 		HttpService:PostAsync(
 			BASE_URL .. "/result",
 			HttpService:JSONEncode({ id = cmd.id, ok = ok, message = tostring(message) }),
-			Enum.HttpContentType.ApplicationJson
+			Enum.HttpContentType.ApplicationJson,
+			false,
+			HEADERS
 		)
 	end)
 end
@@ -136,7 +140,7 @@ task.spawn(function()
 	while true do
 		if enabled then
 			local ok, body = pcall(function()
-				return HttpService:GetAsync(BASE_URL .. "/poll?place=" .. HttpService:UrlEncode(game.Name), true)
+				return HttpService:GetAsync(BASE_URL .. "/poll?place=" .. HttpService:UrlEncode(game.Name), true, HEADERS)
 			end)
 			if ok then
 				if warned then
@@ -146,7 +150,8 @@ task.spawn(function()
 				local decoded, cmds = pcall(HttpService.JSONDecode, HttpService, body)
 				if decoded and typeof(cmds) == "table" then
 					for _, cmd in cmds do
-						runCommand(cmd)
+						-- Chaque ordre dans sa propre tâche : un code qui attend ne bloque plus la connexion.
+						task.spawn(runCommand, cmd)
 					end
 				end
 			elseif not warned then

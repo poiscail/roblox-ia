@@ -22,6 +22,7 @@ TOOLS = [
     tool("start_stop_play", {"studio_id": {"type": "string"},
                              "mode": {"type": "string", "enum": ["start_play", "stop", "run_server"]}}),
     tool("get_console_output", {"studio_id": {"type": "string"}}),
+    tool("insert_asset", {"studio_id": {"type": "string"}, "asset_id": {"type": "integer"}}),
 ]
 
 
@@ -46,6 +47,8 @@ def call(name, a):
             if plays == 1:
                 console.append("ServerScriptService.Score_IA:12: attempt to index nil with 'leaderstats'")
         return text("ok")
+    if name == "insert_asset":
+        return text(f"modèle {a['asset_id']} inséré")
     if name == "get_console_output":
         return text("\n".join(console))
     return text("outil inconnu", True)

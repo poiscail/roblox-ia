@@ -32,7 +32,9 @@ impl Mcp {
 
     pub fn connect(program: &str, args: &[String]) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
+        // 30 s max : si Studio est fermé ou bloqué, on repasse au plugin au lieu d'attendre à vie.
         let (client, tools) = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
             let cmd = tokio::process::Command::new(program).configure(|c| {
                 c.args(args);
                 #[cfg(windows)]
@@ -41,6 +43,9 @@ impl Mcp {
             let client = ().serve(TokioChildProcess::new(cmd).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
             let tools = client.list_all_tools().await.map_err(|e| e.to_string())?;
             Ok::<_, String>((client, tools))
+            })
+            .await
+            .map_err(|_| "le serveur MCP de Studio ne répond pas (Studio ouvert ?)".to_string())?
         })?;
         let mut mcp = Self { rt, client, tools, studio_id: None };
         // Serveur intégré : chaque outil demande quel Studio viser.
@@ -98,6 +103,18 @@ impl Mcp {
         let tool = self.find(&["execute_luau", "run_code"]).ok_or("le serveur MCP n'a pas d'outil pour lancer du Luau")?;
         let args = self.args_for(tool, &[(&["code", "luau", "source", "script", "command"], code)]);
         self.call(&tool.name.clone(), args)
+    }
+
+    /// Insère un objet du Creator Store (outil insert_asset du serveur intégré), s'il existe.
+    pub fn insert_asset(&self, id: u64) -> Option<Result<String, String>> {
+        let tool = self.find(&["insert_asset"])?;
+        let mut args = self.args_for(tool, &[]);
+        let props = tool.input_schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+        if let Some((name, schema)) = props.iter().find(|(n, _)| ["asset_id", "assetId", "id"].contains(&n.as_str())) {
+            let as_text = schema.get("type").and_then(Value::as_str) == Some("string");
+            args.insert(name.clone(), if as_text { json!(id.to_string()) } else { json!(id) });
+        }
+        Some(self.call(&tool.name.clone(), args))
     }
 
     pub fn can_playtest(&self) -> bool {
@@ -187,5 +204,6 @@ pub mod tests {
         let errs = m.playtest(0).unwrap();
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(m.run_luau("CRASH").is_err());
+        assert_eq!(m.insert_asset(42).unwrap().unwrap(), "modèle 42 inséré");
     }
 }

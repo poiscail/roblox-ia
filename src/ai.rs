@@ -2,13 +2,15 @@
 //! écrit du Luau qui part directement dans Studio. En cas d'erreur, l'agent corrige une fois.
 //!
 //! Toute IA au format OpenAI (`/chat/completions`) marche : Pollinations (gratuit sans clé),
-//! Groq ou Gemini (clé gratuite), Ollama (local).
+//! Groq, Gemini, OpenRouter (clé gratuite), Cerebras (essai), Ollama (local).
+//! Si l'IA choisie échoue, on bascule sur les autres qui ont une clé, puis Pollinations.
 
 use crate::bridge::Bridge;
 use crate::mcp::Mcp;
 use crate::Msg;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -17,6 +19,9 @@ pub struct AiConfig {
     pub url: String,
     pub key: String,
     pub model: String,
+    /// Clé de chaque service (nom du preset → clé), pour la bascule automatique.
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
 }
 
 impl Default for AiConfig {
@@ -30,38 +35,57 @@ pub struct Preset {
     pub url: &'static str,
     pub model: &'static str,
     pub help: &'static str,
+    pub needs_key: bool,
 }
 
 impl Preset {
     pub fn config(&self) -> AiConfig {
-        AiConfig { url: self.url.into(), key: String::new(), model: self.model.into() }
+        AiConfig { url: self.url.into(), key: String::new(), model: self.model.into(), keys: BTreeMap::new() }
     }
 }
 
-pub const PRESETS: [Preset; 4] = [
+pub const PRESETS: [Preset; 6] = [
     Preset {
         name: "Pollinations",
         url: "https://text.pollinations.ai/openai",
         model: "openai",
         help: "Gratuit, sans clé ni compte, mais limité à 1 réponse toutes les 45 s (les agents prennent ~4 min).",
+        needs_key: false,
     },
     Preset {
         name: "Groq",
         url: "https://api.groq.com/openai/v1/chat/completions",
         model: "llama-3.3-70b-versatile",
         help: "Clé gratuite sur console.groq.com. Très rapide.",
+        needs_key: true,
     },
     Preset {
         name: "Gemini",
         url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         model: "gemini-2.5-flash",
         help: "Clé gratuite sur aistudio.google.com.",
+        needs_key: true,
+    },
+    Preset {
+        name: "OpenRouter",
+        url: "https://openrouter.ai/api/v1/chat/completions",
+        model: "google/gemma-4-31b-it:free",
+        help: "Clé gratuite sur openrouter.ai, modèles « :free » (20 req/min, 50 par jour).",
+        needs_key: true,
+    },
+    Preset {
+        name: "Cerebras",
+        url: "https://api.cerebras.ai/v1/chat/completions",
+        model: "qwen-3.8-27b",
+        help: "Essai gratuit de 5 $ sur cloud.cerebras.ai (30 jours, carte demandée). Très rapide.",
+        needs_key: true,
     },
     Preset {
         name: "Ollama",
         url: "http://localhost:11434/v1/chat/completions",
         model: "qwen2.5-coder",
         help: "100 % local et gratuit : installe Ollama puis `ollama pull qwen2.5-coder`.",
+        needs_key: false,
     },
 ];
 
@@ -130,6 +154,44 @@ const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande
 /// Un appel à l'IA : renvoie le texte de la réponse.
 /// Les offres gratuites limitent le rythme (Pollinations : 1 réponse / 45 s) : on attend et on réessaie.
 pub fn chat(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
+    let list = candidates(cfg);
+    let mut errors = vec![];
+    for (i, c) in list.iter().enumerate() {
+        // Seul le dernier recours attend la fin d'une limite ; les autres passent la main tout de suite.
+        let r = if i + 1 == list.len() { chat_retry(c, messages) } else { chat_once(c, messages) };
+        match r {
+            Ok(t) => return Ok(t),
+            Err(e) => errors.push(format!("{} : {e}", crate::short_host(&c.url))),
+        }
+    }
+    Err(errors.join(" | "))
+}
+
+/// L'IA choisie, puis chaque service qui a une clé, puis Pollinations (sans clé) en dernier.
+pub fn candidates(cfg: &AiConfig) -> Vec<AiConfig> {
+    let mut main = cfg.clone();
+    if main.key.trim().is_empty() {
+        if let Some(p) = PRESETS.iter().find(|p| p.url == main.url) {
+            main.key = cfg.keys.get(p.name).cloned().unwrap_or_default();
+        }
+    }
+    let mut list = vec![main];
+    let mut add = |p: &Preset, key: String| {
+        if !list.iter().any(|c| c.url == p.url) {
+            list.push(AiConfig { key, ..p.config() });
+        }
+    };
+    for p in PRESETS.iter().filter(|p| p.needs_key) {
+        if let Some(k) = cfg.keys.get(p.name).filter(|k| !k.trim().is_empty()) {
+            add(p, k.clone());
+        }
+    }
+    add(&PRESETS[0], String::new());
+    list
+}
+
+/// Une IA, en attendant puis réessayant si elle est saturée.
+fn chat_retry(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let mut tries = 0;
     loop {
         match chat_once(cfg, messages) {
@@ -153,14 +215,15 @@ fn retry_after(err: &str) -> u64 {
         .min(90)
 }
 
-fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
+pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let mut req = ureq::post(&cfg.url).timeout(Duration::from_secs(240));
     if !cfg.key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key.trim()));
     }
     let resp = req.send_json(json!({ "model": cfg.model, "messages": messages })).map_err(|e| match e {
         ureq::Error::Status(code, r) => format!("HTTP {code} : {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()),
-        e => e.to_string(),
+        // Une adresse perso peut contenir une clé (?key=…) : on ne la recopie pas dans le journal.
+        e => e.to_string().replace(&cfg.url, crate::short_host(&cfg.url)),
     })?;
     let v: Value = resp.into_json().map_err(|e| e.to_string())?;
     v["choices"][0]["message"]["content"]
@@ -188,6 +251,91 @@ pub fn check_syntax(code: &str) -> Result<(), String> {
     })
 }
 
+const PICKER: &str = "Tu choisis des objets tout faits dans le Creator Store de Roblox pour décorer une map \
+    (arbres, rochers, maisons, véhicules…). Réponds UNIQUEMENT avec une liste JSON de 0 à 4 mots-clés de recherche \
+    en anglais, par exemple [\"palm tree\", \"rock\"]. Liste vide [] si la tâche n'en a pas besoin.";
+
+/// Agent Map : l'IA choisit des mots-clés, on cherche dans le Creator Store (même recherche que
+/// la page Catalogue) et on insère le premier modèle gratuit sans script. Renvoie la note pour l'agent.
+fn insert_store_models(cfg: &AiConfig, task: &str, bridge: &Bridge, mcp: &Option<Mcp>, tx: &Sender<Msg>) -> String {
+    let answer = match chat(cfg, &[msg("system", PICKER), msg("user", task)]) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = tx.send(Msg::Log(false, format!("Map : choix des modèles impossible : {e}")));
+            return String::new();
+        }
+    };
+    let keywords: Vec<String> = match (answer.find('['), answer.rfind(']')) {
+        (Some(a), Some(b)) if a < b => serde_json::from_str(&answer[a..=b]).unwrap_or_default(),
+        _ => vec![],
+    };
+    let mut inserted = vec![];
+    for kw in keywords.iter().take(4) {
+        // Sans script : un modèle inconnu avec des scripts pourrait contenir n'importe quoi.
+        let Some(asset) = crate::roblox::search(kw, 10).ok().and_then(|l| l.into_iter().find(|a| a.free && !a.has_scripts)) else {
+            let _ = tx.send(Msg::Log(false, format!("Map : aucun modèle gratuit et sans script pour « {kw} »")));
+            continue;
+        };
+        let result = match mcp.as_ref().and_then(|m| m.insert_asset(asset.id)) {
+            Some(r) => r,
+            // Plugin en secours, seulement s'il est connecté (sinon 30 s d'attente pour rien).
+            None if bridge.studio_connected().is_none() => Err("ni outil insert_asset ni plugin connecté".into()),
+            None => match bridge.send_and_wait("insert_asset", json!({ "id": asset.id }), 30) {
+                Some(r) if r.ok => Ok(r.message),
+                Some(r) => Err(r.message),
+                None => Err("Studio n'a pas répondu".into()),
+            },
+        };
+        match result {
+            Ok(out) => {
+                let _ = tx.send(Msg::Log(true, format!("Map : modèle « {} » ({}) inséré depuis le Creator Store", asset.name, asset.id)));
+                inserted.push(format!("« {} » (id {}, recherche « {kw} ») : {out}", asset.name, asset.id));
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Log(false, format!("Map : insertion de « {} » impossible : {e}", asset.name)));
+            }
+        }
+    }
+    if inserted.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nModèles du Creator Store déjà insérés dans Workspace (devant la caméra) : {}. \
+         Retrouve-les dans Workspace par leur nom, range-les dans Map_IA et place-les avec PivotTo ; clone-les si tu en veux plusieurs.",
+        inserted.join(" ; ")
+    )
+}
+
+/// Analyse selene (l'outil de référence pour Luau/Roblox) avec son standard Roblox.
+/// Renvoie les erreurs bloquantes ; les simples avertissements n'empêchent pas l'envoi.
+pub fn lint(code: &str) -> Vec<String> {
+    use selene_lib::{lints::Severity, standard_library::StandardLibrary, Checker, CheckerConfig};
+    use std::sync::OnceLock;
+    static CHECKER: OnceLock<Option<Checker<Value>>> = OnceLock::new();
+    let checker = CHECKER.get_or_init(|| {
+        // Le standard « roblox » complet est généré par l'outil selene depuis l'API de Roblox ;
+        // la bibliothèque n'en livre que la base : on y ajoute les objets globaux de Studio.
+        let mut std = StandardLibrary::roblox_base();
+        let extra = "globals:\n  game: {struct: Instance}\n  workspace: {struct: Instance}\n  script: {struct: Instance}\n  plugin: {struct: Instance}\n";
+        std.extend(serde_yaml::from_str(extra).ok()?);
+        Checker::new(CheckerConfig::default(), std).ok()
+    });
+    let (Some(checker), Ok(ast)) = (checker, full_moon::parse(code)) else { return vec![] };
+    checker
+        .test_on(&ast)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        // La base Roblox de selene ne liste pas tous les Enum (le standard complet est généré
+        // par l'outil) : Enum.Font.GothamBold y passerait pour faux. On ignore ces cas-là.
+        .filter(|d| !d.diagnostic.message.contains("`Enum"))
+        .take(5)
+        .map(|d| {
+            let line = code.get(..d.diagnostic.primary_label.range.0 as usize).unwrap_or(code).lines().count().max(1);
+            format!("ligne {line} : {} ({})", d.diagnostic.message, d.diagnostic.code)
+        })
+        .collect()
+}
+
 /// Réponse de l'IA coupée en route (trop longue) : le code ne finit pas par son `return`.
 fn looks_cut(code: &str) -> bool {
     let last = code.trim_end().lines().last().unwrap_or("").trim_start();
@@ -206,27 +354,38 @@ pub fn parse_plan(text: &str) -> Result<Vec<String>, String> {
 /// Tout le travail des agents, dans un thread à part (l'interface reste fluide).
 /// `mcp` : le serveur MCP officiel de Studio s'il est connecté, sinon le plugin maison (`bridge`).
 pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) {
+    if let Some(tasks) = make_plan(&cfg, &request, &tx) {
+        build(cfg, request, tasks, bridge, mcp, tx);
+    }
+}
+
+/// Le chef découpe la demande : une tâche (peut-être vide) par agent. None si échec (déjà signalé).
+pub fn make_plan(cfg: &AiConfig, request: &str, tx: &Sender<Msg>) -> Option<Vec<String>> {
+    // Agent 0 = chef, puis 1.. = AGENTS.
+    let _ = tx.send(Msg::Agent(0, "Découpe la demande…".into()));
+    match chat(cfg, &[msg("system", CHEF), msg("user", request)]).and_then(|t| parse_plan(&t)) {
+        Ok(t) => {
+            let _ = tx.send(Msg::Agent(0, "Plan prêt".into()));
+            let _ = tx.send(Msg::Log(true, "Chef : plan prêt".into()));
+            Some(t)
+        }
+        Err(e) => {
+            let _ = tx.send(Msg::Agent(0, "Échec".into()));
+            let _ = tx.send(Msg::Log(false, format!("Chef : {e}")));
+            let _ = tx.send(Msg::PipelineEnd);
+            None
+        }
+    }
+}
+
+/// Les agents construisent, chacun sa tâche du plan (éventuellement modifié par l'utilisateur).
+pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) {
     let log = |ok: bool, s: String| {
         let _ = tx.send(Msg::Log(ok, s));
     };
     let state = |i: usize, s: &str| {
         let _ = tx.send(Msg::Agent(i, s.to_string()));
     };
-
-    // Agent 0 = chef, puis 1.. = AGENTS.
-    state(0, "Découpe la demande…");
-    let plan = chat(&cfg, &[msg("system", CHEF), msg("user", &request)]).and_then(|t| parse_plan(&t));
-    let tasks = match plan {
-        Ok(t) => t,
-        Err(e) => {
-            state(0, "Échec");
-            log(false, format!("Chef : {e}"));
-            let _ = tx.send(Msg::PipelineEnd);
-            return;
-        }
-    };
-    state(0, "Plan prêt");
-    log(true, "Chef : plan prêt".into());
 
     // Ce que les agents précédents ont créé, pour que les noms restent cohérents (ex. leaderstats, RemoteEvent).
     let mut done: Vec<String> = vec![];
@@ -240,7 +399,11 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, mcp: Option<
         // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
         let doc = crate::docs::for_agent(&format!("{request} {task}"), agent.classes);
         let system = if doc.is_empty() { format!("{}\n{RULES}", agent.prompt) } else { format!("{}\n{RULES}\n\n{doc}", agent.prompt) };
-        let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
+        let mut before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
+        if agent.key == "map" {
+            state(slot, "Choisit des modèles…");
+            before += &insert_store_models(&cfg, &task, &bridge, &mcp, &tx);
+        }
         let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))];
 
         for attempt in 1..=MAX_TRIES {
@@ -256,6 +419,7 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, mcp: Option<
             let _ = tx.send(Msg::Code(slot, code.clone()));
 
             // Le problème à renvoyer à l'agent, s'il y en a un.
+            let lint_errors = lint(&code);
             let problem = if let Err(e) = check_syntax(&code) {
                 // Erreur de syntaxe : on la renvoie à l'agent sans déranger Studio.
                 if looks_cut(&code) {
@@ -263,6 +427,8 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, mcp: Option<
                 } else {
                     format!("Ce code a une erreur de syntaxe Luau : {e}")
                 }
+            } else if !lint_errors.is_empty() {
+                format!("L'analyse selene (standard Roblox) a trouvé ces erreurs : {}", lint_errors.join(" ; "))
             } else {
                 state(slot, "Envoie à Studio…");
                 let result = match &mcp {
@@ -329,6 +495,28 @@ mod tests {
     }
 
     #[test]
+    fn fallback_order() {
+        let mut cfg = AiConfig { url: PRESETS[1].url.into(), ..AiConfig::default() };
+        cfg.keys.insert("Groq".into(), "g".into());
+        cfg.keys.insert("OpenRouter".into(), "o".into());
+        cfg.keys.insert("Gemini".into(), " ".into());
+        let c = candidates(&cfg);
+        let names: Vec<&str> = c.iter().map(|c| PRESETS.iter().find(|p| p.url == c.url).unwrap().name).collect();
+        assert_eq!(names, ["Groq", "OpenRouter", "Pollinations"]);
+        assert_eq!(c[0].key, "g", "clé du service choisi reprise de la liste");
+    }
+
+    #[test]
+    fn selene_lint() {
+        assert!(lint("local p = Instance.new(\"Part\")\np.Parent = workspace\ngame:GetService(\"Players\")\nreturn \"ok\"").is_empty());
+        let e = lint("local p = Instance.new(\"Part\")\np.Parent = workspace\nprint(scor)");
+        assert!(e.iter().any(|l| l.contains("undefined_variable") && l.starts_with("ligne 3")), "{e:?}");
+        assert!(lint("local x = Vector3.new(1, 2, 3)\nlocal y = CFrame.new(x)\ntask.wait(1)").is_empty());
+        let enums = "local t = Instance.new(\"TextLabel\")\nt.Font = Enum.Font.GothamBold\nlocal p = Instance.new(\"Part\")\np.Material = Enum.Material.Grass\np.Shape = Enum.PartType.Cylinder";
+        assert!(lint(enums).is_empty(), "{:?}", lint(enums));
+    }
+
+    #[test]
     fn cut_detection() {
         assert!(looks_cut("local a = 1\nreturn \"Plateforme d'explo"));
         assert!(!looks_cut("local a = 1\nreturn \"ok\"\n"));
@@ -382,7 +570,9 @@ mod tests {
             for mut req in server.incoming_requests() {
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
-                let answer = if body.contains("CHEF DE PROJET") {
+                let answer = if body.contains("Creator Store de Roblox") {
+                    "[]".to_string() // pas de modèle : ce test reste hors ligne
+                } else if body.contains("CHEF DE PROJET") {
                     r#"{"map": "une plateforme", "ui": "", "scripts": "un score"}"#.to_string()
                 } else {
                     "```lua\nlocal p = Instance.new(\"Part\")\np.Parent = workspace\nreturn \"créé\"\n```".to_string()
@@ -391,7 +581,7 @@ mod tests {
                 let _ = req.respond(tiny_http::Response::from_string(resp));
             }
         });
-        let cfg = AiConfig { url: "http://127.0.0.1:34992/v1/chat/completions".into(), key: String::new(), model: "faux".into() };
+        let cfg = AiConfig { url: "http://127.0.0.1:34992/v1/chat/completions".into(), model: "faux".into(), ..AiConfig::default() };
         let (tx, rx) = std::sync::mpsc::channel();
         run_pipeline(cfg, "un obby".into(), Bridge::default(), Some(crate::mcp::tests::fake()), tx);
         let (steps, logs) = drain(rx);
@@ -411,6 +601,18 @@ mod tests {
         let syntax = logs.iter().filter(|l| l.contains("syntaxe")).count();
         println!("étapes réussies : {steps:?}, erreurs de syntaxe corrigées : {syntax}");
         assert!(!steps.is_empty());
+    }
+
+    /// Choix et insertion de modèles du Creator Store, avec la vraie IA et le vrai catalogue :
+    /// `cargo test live_store -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_store() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let note = insert_store_models(&AiConfig::default(), "Une île tropicale avec des palmiers et des rochers", &Bridge::default(), &Some(crate::mcp::tests::fake()), &tx);
+        drain(rx);
+        println!("{note}");
+        assert!(note.contains("inséré"), "{note}");
     }
 
     /// Le chef de projet avec la vraie IA gratuite : `cargo test -- --ignored`

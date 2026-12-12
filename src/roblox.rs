@@ -154,6 +154,82 @@ pub fn parse_stats(games: &Value, votes: &Value) -> Option<GameStats> {
     })
 }
 
+/// Métriques demandées à l'API Analytics : (nom API, libellé).
+pub const METRICS: [(&str, &str); 4] = [
+    ("DailyActiveUsers", "Joueurs par jour"),
+    ("ForwardD1Retention", "Reviennent le lendemain"),
+    ("ForwardD7Retention", "Reviennent 7 jours après"),
+    ("DailyRevenue", "Robux gagnés par jour"),
+];
+
+/// Une série : (jour AAAA-MM-JJ, valeur).
+pub type Series = Vec<(String, f64)>;
+
+/// API Analytics d'Open Cloud : une métrique par jour sur les `days` derniers jours.
+/// Clé API avec la permission universe.analytics:read sur ce jeu.
+pub fn analytics(key: &str, universe: u64, metric: &str, days: u64) -> Result<Series, String> {
+    let today = days_since_epoch();
+    let body = serde_json::json!({
+        "metric": metric,
+        "granularity": "OneDay",
+        "startTime": format!("{}T00:00:00Z", civil_date(today.saturating_sub(days))),
+        "endTime": format!("{}T00:00:00Z", civil_date(today)),
+    });
+    let call = |req: ureq::Request| req.set("x-api-key", key.trim()).timeout(Duration::from_secs(20));
+    let mut v: Value = call(ureq::post(&format!("https://apis.roblox.com/analytics-query-api/v1/universes/{universe}/metrics")))
+        .send_json(body)
+        .map_err(|e| match e {
+            ureq::Error::Status(401, _) => "clé refusée (401) : vérifie la clé et sa permission universe.analytics:read sur ce jeu".to_string(),
+            ureq::Error::Status(code, r) => format!("HTTP {code} : {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
+            e => e.to_string(),
+        })?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    // Calcul pas encore prêt (202) : on redemande l'opération quelques fois.
+    for _ in 0..10 {
+        if v["done"].as_bool() != Some(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let path = v["path"].as_str().unwrap_or_default().to_string();
+        v = call(ureq::get(&format!("https://apis.roblox.com/analytics-query-api/{path}"))).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
+    }
+    parse_analytics(&v)
+}
+
+pub fn parse_analytics(v: &Value) -> Result<Series, String> {
+    if let Some(msg) = v["error"]["message"].as_str() {
+        return Err(msg.to_string());
+    }
+    if v["done"].as_bool() == Some(false) {
+        return Err("Roblox calcule encore ces chiffres, réessaie dans un moment".into());
+    }
+    Ok(v["response"]["values"][0]["dataPoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p["time"].as_str()?.chars().take(10).collect(), p["value"].as_f64()?)))
+        .collect())
+}
+
+fn days_since_epoch() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0)
+}
+
+/// Jour n depuis 1970 -> "AAAA-MM-JJ" (algorithme « civil_from_days » de Howard Hinnant).
+pub fn civil_date(n: u64) -> String {
+    let z = n as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// 1234567 -> "1 234 567"
 pub fn fmt_num(n: u64) -> String {
     let s = n.to_string();
@@ -199,6 +275,16 @@ mod tests {
         let t = json!({"data":[{"targetId":7,"imageUrl":"https://x/7.png"}]});
         assert_eq!(thumb_for(&t, 7).as_deref(), Some("https://x/7.png"));
         assert_eq!(thumb_for(&t, 8), None);
+
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(20_434), "2025-12-12");
+        // Forme de réponse de la doc Analytics (opération terminée tout de suite).
+        let ok = json!({"path": "v1/universes/1/operations/metrics/x", "done": true,
+            "response": {"values": [{"breakdowns": [], "dataPoints": [
+                {"time": "2026-01-01T00:00:00Z", "value": 120}, {"time": "2026-01-02T00:00:00Z", "value": 98.5}]}]}});
+        assert_eq!(parse_analytics(&ok).unwrap(), vec![("2026-01-01".to_string(), 120.0), ("2026-01-02".to_string(), 98.5)]);
+        assert!(parse_analytics(&json!({"done": true, "error": {"code": 2001, "message": "bad"}})).is_err());
+        assert!(parse_analytics(&json!({"done": false, "path": "p"})).is_err());
 
         let g = parse_user_games(&json!({"data":[{"id":1,"name":"Chaos Canyon","rootPlace":{"id":14403}}]}));
         assert_eq!(g, vec![("Chaos Canyon".to_string(), 14403)]);

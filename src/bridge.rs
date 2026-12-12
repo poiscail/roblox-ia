@@ -3,6 +3,9 @@
 //! Le plugin interroge `GET /poll` toutes les ~0,5 s pour récupérer les ordres en attente,
 //! puis renvoie le résultat de chaque ordre avec `POST /result`.
 //! Tout reste sur la machine : le serveur n'écoute que sur 127.0.0.1.
+//! Sécurité : une page web ouverte dans le navigateur peut aussi joindre 127.0.0.1. On exige donc
+//! un jeton secret dans l'en-tête X-RobloxIA-Token (un navigateur ne peut pas l'envoyer sans
+//! accord CORS, que ce serveur ne donne jamais) et on vérifie l'en-tête Host (contre le DNS rebinding).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -15,7 +18,7 @@ pub const PORT: u16 = 34872;
 #[derive(Debug, Clone, Serialize)]
 pub struct Command {
     pub id: u64,
-    /// "ping", "create_part" ou "run_code"
+    /// "ping", "create_part", "run_code", "insert_asset" ou "stats"
     pub kind: String,
     /// Paramètres libres selon le type d'ordre.
     pub args: serde_json::Value,
@@ -45,9 +48,29 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct Bridge {
     inner: Arc<Mutex<Inner>>,
+    /// Jeton que le plugin doit envoyer (vide seulement dans les tests).
+    token: Arc<String>,
+}
+
+pub const TOKEN_HEADER: &str = "X-RobloxIA-Token";
+
+/// Jeton aléatoire de 32 caractères hexadécimaux (graine aléatoire de la bibliothèque standard).
+pub fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    (0..2)
+        .map(|i| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() + i);
+            format!("{:016x}", h.finish())
+        })
+        .collect()
 }
 
 impl Bridge {
+    pub fn with_token(token: String) -> Self {
+        Self { token: Arc::new(token), ..Default::default() }
+    }
+
     /// Met un ordre en file d'attente et renvoie son numéro.
     pub fn send(&self, kind: &str, args: serde_json::Value) -> u64 {
         let mut s = self.inner.lock().unwrap();
@@ -113,7 +136,14 @@ impl Bridge {
             .map_err(|e| format!("Impossible d'ouvrir le port {port} : {e}"))?;
         let bridge = self.clone();
         std::thread::spawn(move || {
+            let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
             for mut req in server.incoming_requests() {
+                let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+                let (host, token) = (header("Host"), header(TOKEN_HEADER));
+                if !hosts.contains(&host) || token != *bridge.token {
+                    let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"refusé\"}").with_status_code(403));
+                    continue;
+                }
                 let url = req.url().to_string();
                 let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
                 let response = match (req.method(), path) {
@@ -128,7 +158,8 @@ impl Bridge {
                     }
                     (tiny_http::Method::Post, "/result") => {
                         let mut body = String::new();
-                        let _ = req.as_reader().read_to_string(&mut body);
+                        // 1 Mo max : une réponse du plugin n'a pas besoin de plus.
+                        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 1 << 20), &mut body);
                         if let Ok(r) = serde_json::from_str::<CommandResult>(&body) {
                             bridge.inner.lock().unwrap().results.push(r);
                         }
@@ -222,13 +253,31 @@ pub mod http_test {
         let b = Bridge::default();
         b.start_server_on(TEST_PORT).unwrap();
         b.send("ping", serde_json::json!({}));
-        let r = call(TEST_PORT, "GET /poll?place=Ma%20Place HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let r = call(TEST_PORT, "GET /poll?place=Ma%20Place HTTP/1.1\r\nHost: 127.0.0.1:34990\r\nConnection: close\r\n\r\n");
         assert!(r.contains("\"kind\":\"ping\""), "{r}");
         assert_eq!(b.studio_connected().as_deref(), Some("Ma Place"));
         let body = r#"{"id":1,"ok":true,"message":"pong"}"#;
-        call(TEST_PORT, &format!("POST /result HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        call(TEST_PORT, &format!("POST /result HTTP/1.1\r\nHost: 127.0.0.1:34990\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
         let res = b.take_results();
         assert_eq!(res.len(), 1);
         assert!(res[0].ok);
+    }
+
+    /// Une page web (sans jeton, ou via un autre nom d'hôte) ne peut ni lire ni vider la file.
+    #[test]
+    fn rejects_web_pages() {
+        const PORT: u16 = 34993;
+        let b = Bridge::with_token("secret".into());
+        b.start_server_on(PORT).unwrap();
+        b.send("run_code", serde_json::json!({"code": "print(1)"}));
+        let no_token = call(PORT, "GET /poll HTTP/1.1\r\nHost: 127.0.0.1:34993\r\nConnection: close\r\n\r\n");
+        assert!(no_token.starts_with("HTTP/1.1 403"), "{no_token}");
+        let rebinding = call(PORT, "GET /poll HTTP/1.1\r\nHost: evil.com:34993\r\nX-RobloxIA-Token: secret\r\nConnection: close\r\n\r\n");
+        assert!(rebinding.starts_with("HTTP/1.1 403"), "{rebinding}");
+        let body = r#"{"id":1,"ok":false,"message":"faux"}"#;
+        call(PORT, &format!("POST /result HTTP/1.1\r\nHost: 127.0.0.1:34993\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        assert!(b.take_results().is_empty(), "résultat forgé refusé");
+        let plugin = call(PORT, "GET /poll HTTP/1.1\r\nHost: 127.0.0.1:34993\r\nX-RobloxIA-Token: secret\r\nConnection: close\r\n\r\n");
+        assert!(plugin.contains("print(1)"), "le vrai plugin reçoit l'ordre : {plugin}");
     }
 }
