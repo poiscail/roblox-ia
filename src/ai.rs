@@ -5,6 +5,7 @@
 //! Groq ou Gemini (clé gratuite), Ollama (local).
 
 use crate::bridge::Bridge;
+use crate::mcp::Mcp;
 use crate::Msg;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -69,6 +70,8 @@ pub struct Agent {
     pub key: &'static str,
     /// Étape du projet cochée quand l'agent réussit (voir projects::STEPS).
     pub step: usize,
+    /// Classes Roblox dont on lui donne la doc.
+    classes: &'static [&'static str],
     prompt: &'static str,
 }
 
@@ -77,6 +80,7 @@ pub const AGENTS: [Agent; 3] = [
         name: "Map",
         key: "map",
         step: 0,
+        classes: &["Part", "Model", "Folder", "SpawnLocation", "Lighting", "Terrain"],
         prompt: "Tu es l'agent MAP. Tu construis le décor et le terrain : sol, bâtiments, obstacles, \
                  décorations, points d'apparition (SpawnLocation), éclairage (Lighting). \
                  Range tout dans un Folder « Map_IA » dans Workspace (remplace-le s'il existe). \
@@ -86,6 +90,7 @@ pub const AGENTS: [Agent; 3] = [
         name: "Interface",
         key: "ui",
         step: 1,
+        classes: &["ScreenGui", "Frame", "TextLabel", "TextButton", "UICorner", "UIStroke", "LocalScript"],
         prompt: "Tu es l'agent INTERFACE. Tu crées l'interface joueur : un ScreenGui « UI_IA » dans StarterGui \
                  (remplace-le s'il existe) avec Frame, TextLabel, TextButton, UICorner, UIStroke… \
                  Interface moderne, lisible sur PC et mobile (Scale plutôt qu'Offset). \
@@ -95,6 +100,7 @@ pub const AGENTS: [Agent; 3] = [
         name: "Scripts",
         key: "scripts",
         step: 2,
+        classes: &["Script", "LocalScript", "RemoteEvent", "Players", "ReplicatedStorage", "ServerScriptService", "BasePart"],
         prompt: "Tu es l'agent SCRIPTS. Tu écris la logique du jeu : Script dans ServerScriptService, \
                  LocalScript dans StarterPlayer.StarterPlayerScripts, RemoteEvent dans ReplicatedStorage, \
                  leaderstats si utile. Crée chaque script avec Instance.new puis remplis sa propriété Source \
@@ -108,10 +114,13 @@ const RULES: &str = "Règles : réponds UNIQUEMENT avec un bloc ```lua contenant
     Pas de wait ni de boucle infinie au niveau supérieur (c'est permis dans le Source des scripts créés). \
     Écris le Source des scripts entre [==[ et ]==] pour ne jamais casser les chaînes. \
     N'invente pas d'API : seulement des classes, propriétés et services Roblox réels. \
+    Reste concis : 120 lignes au plus, avec des boucles et des fonctions plutôt que des répétitions. \
     Termine par `return \"résumé court de ce qui a été créé\"`.";
 
 /// Essais par agent (le premier + les corrections).
 const MAX_TRIES: usize = 3;
+/// Durée du test automatique du jeu (serveur MCP officiel seulement).
+const PLAYTEST_SECS: u64 = 6;
 
 const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande en trois tâches précises, \
     une par agent : map (décor, terrain), ui (interface joueur), scripts (logique du jeu). \
@@ -124,7 +133,8 @@ pub fn chat(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let mut tries = 0;
     loop {
         match chat_once(cfg, messages) {
-            Err(e) if tries < 4 && (e.starts_with("HTTP 402") || e.starts_with("HTTP 429")) => {
+            // 402/429 : limite de l'offre gratuite ; 5xx : service saturé un instant.
+            Err(e) if tries < 4 && (e.starts_with("HTTP 402") || e.starts_with("HTTP 429") || e.starts_with("HTTP 5")) => {
                 tries += 1;
                 std::thread::sleep(Duration::from_secs(retry_after(&e) + 2));
             }
@@ -178,6 +188,13 @@ pub fn check_syntax(code: &str) -> Result<(), String> {
     })
 }
 
+/// Réponse de l'IA coupée en route (trop longue) : le code ne finit pas par son `return`.
+fn looks_cut(code: &str) -> bool {
+    let last = code.trim_end().lines().last().unwrap_or("").trim_start();
+    // Même un `return` peut être coupé en plein milieu de sa chaîne.
+    !last.starts_with("return") || check_syntax(last).is_err()
+}
+
 /// Lit le JSON du chef : une tâche (éventuellement vide) par agent, dans l'ordre de AGENTS.
 pub fn parse_plan(text: &str) -> Result<Vec<String>, String> {
     let (a, b) = (text.find('{'), text.rfind('}'));
@@ -187,7 +204,8 @@ pub fn parse_plan(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Tout le travail des agents, dans un thread à part (l'interface reste fluide).
-pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, tx: Sender<Msg>) {
+/// `mcp` : le serveur MCP officiel de Studio s'il est connecté, sinon le plugin maison (`bridge`).
+pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) {
     let log = |ok: bool, s: String| {
         let _ = tx.send(Msg::Log(ok, s));
     };
@@ -219,7 +237,9 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, tx: Sender<M
             continue;
         }
         log(true, format!("{} : {task}", agent.name));
-        let system = format!("{}\n{RULES}", agent.prompt);
+        // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
+        let doc = crate::docs::for_agent(&format!("{request} {task}"), agent.classes);
+        let system = if doc.is_empty() { format!("{}\n{RULES}", agent.prompt) } else { format!("{}\n{RULES}\n\n{doc}", agent.prompt) };
         let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
         let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))];
 
@@ -234,39 +254,63 @@ pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, tx: Sender<M
                 }
             };
             let _ = tx.send(Msg::Code(slot, code.clone()));
-            // Erreur de syntaxe : on la renvoie à l'agent sans déranger Studio.
-            if let Err(e) = check_syntax(&code) {
-                log(false, format!("{} (essai {attempt}) : syntaxe Luau invalide : {e}", agent.name));
-                if attempt == MAX_TRIES {
-                    state(slot, "Échec");
+
+            // Le problème à renvoyer à l'agent, s'il y en a un.
+            let problem = if let Err(e) = check_syntax(&code) {
+                // Erreur de syntaxe : on la renvoie à l'agent sans déranger Studio.
+                if looks_cut(&code) {
+                    "Ton code a été coupé : il était trop long. Renvoie une version BEAUCOUP plus courte (moins de 100 lignes), qui finit par return.".to_string()
+                } else {
+                    format!("Ce code a une erreur de syntaxe Luau : {e}")
                 }
-                messages.push(msg("assistant", &format!("```lua\n{code}\n```")));
-                messages.push(msg("user", &format!("Ce code a une erreur de syntaxe Luau : {e}\nCorrige et renvoie le code complet.")));
-                continue;
-            }
-            state(slot, "Envoie à Studio…");
-            match bridge.send_and_wait("run_code", json!({ "code": code }), 60) {
-                Some(r) if r.ok => {
-                    state(slot, "Terminé");
-                    log(true, format!("{} : {}", agent.name, r.message));
-                    done.push(format!("{} : {}", agent.name, r.message));
-                    let _ = tx.send(Msg::StepDone(agent.step));
-                    break;
-                }
-                Some(r) => {
-                    log(false, format!("{} (essai {attempt}) : {}", agent.name, r.message));
-                    if attempt == MAX_TRIES {
-                        state(slot, "Échec");
+            } else {
+                state(slot, "Envoie à Studio…");
+                let result = match &mcp {
+                    Some(m) => m.run_luau(&code),
+                    None => match bridge.send_and_wait("run_code", json!({ "code": code }), 60) {
+                        Some(r) if r.ok => Ok(r.message),
+                        Some(r) => Err(r.message),
+                        None => {
+                            state(slot, "Studio absent");
+                            log(false, format!("{} : Studio n'a pas répondu (plugin installé et place ouverte ?)", agent.name));
+                            break;
+                        }
+                    },
+                };
+                match result {
+                    Err(e) => format!("Studio a renvoyé cette erreur : {e}"),
+                    Ok(out) => {
+                        // Boucle de test : on lance le jeu quelques secondes et on lit la console.
+                        let errors = match &mcp {
+                            Some(m) if m.can_playtest() => {
+                                state(slot, "Teste le jeu…");
+                                m.playtest(PLAYTEST_SECS).unwrap_or_else(|e| {
+                                    log(false, format!("{} : test du jeu impossible : {e}", agent.name));
+                                    vec![]
+                                })
+                            }
+                            _ => vec![],
+                        };
+                        if errors.is_empty() || attempt == MAX_TRIES {
+                            if !errors.is_empty() {
+                                log(false, format!("{} : erreurs restantes au test : {}", agent.name, errors.join(" | ")));
+                            }
+                            state(slot, "Terminé");
+                            log(true, format!("{} : {out}", agent.name));
+                            done.push(format!("{} : {out}", agent.name));
+                            let _ = tx.send(Msg::StepDone(agent.step));
+                            break;
+                        }
+                        format!("Le code s'est exécuté, mais pendant le test du jeu la console a montré : {}", errors.join(" | "))
                     }
-                    messages.push(msg("assistant", &format!("```lua\n{code}\n```")));
-                    messages.push(msg("user", &format!("Studio a renvoyé cette erreur : {}\nCorrige et renvoie le code complet.", r.message)));
                 }
-                None => {
-                    state(slot, "Studio absent");
-                    log(false, format!("{} : Studio n'a pas répondu (plugin installé et place ouverte ?)", agent.name));
-                    break;
-                }
+            };
+            log(false, format!("{} (essai {attempt}) : {problem}", agent.name));
+            if attempt == MAX_TRIES {
+                state(slot, "Échec");
             }
+            messages.push(msg("assistant", &format!("```lua\n{code}\n```")));
+            messages.push(msg("user", &format!("{problem}\nCorrige et renvoie le code complet.")));
         }
     }
     log(true, "Agents : travail terminé".into());
@@ -285,9 +329,16 @@ mod tests {
     }
 
     #[test]
+    fn cut_detection() {
+        assert!(looks_cut("local a = 1\nreturn \"Plateforme d'explo"));
+        assert!(!looks_cut("local a = 1\nreturn \"ok\"\n"));
+    }
+
+    #[test]
     fn retry_delay() {
         assert_eq!(retry_after("HTTP 402 : Free limit. Retry after 41s, or get"), 41);
         assert_eq!(retry_after("HTTP 429 : trop vite"), 45);
+        assert_eq!(retry_after("HTTP 503 : at its limit. Retry after 10s, or"), 10);
     }
 
     #[test]
@@ -305,40 +356,60 @@ mod tests {
         assert!(parse_plan("pas de json").is_err());
     }
 
-    /// Tout le trajet avec la vraie IA gratuite et un faux Studio (qui joue le plugin en HTTP
-    /// et accepte tout le code) : `cargo test live_pipeline -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn live_pipeline() {
-        use crate::bridge::http_test::call;
-        const PORT: u16 = 34991;
-        let bridge = Bridge::default();
-        bridge.start_server_on(PORT).unwrap();
-        std::thread::spawn(|| loop {
-            let r = call(PORT, "GET /poll?place=Faux HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-            let body = r.split("\r\n\r\n").nth(1).unwrap_or("[]");
-            for c in serde_json::from_str::<Vec<Value>>(body).unwrap_or_default() {
-                let res = json!({"id": c["id"], "ok": true, "message": "code exécuté (faux Studio)"}).to_string();
-                call(PORT, &format!("POST /result HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{res}", res.len()));
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let req = "Une plateforme avec 5 pièces à ramasser et un compteur de score".to_string();
-        run_pipeline(AiConfig::default(), req, bridge, tx);
-        let (mut steps, mut bad_syntax) = (vec![], 0);
+    /// Récupère les messages du pipeline et les affiche.
+    fn drain(rx: std::sync::mpsc::Receiver<Msg>) -> (Vec<usize>, Vec<String>) {
+        let (mut steps, mut logs) = (vec![], vec![]);
         for m in rx.try_iter() {
             match m {
                 Msg::Log(ok, s) => {
-                    bad_syntax += s.contains("syntaxe") as usize;
                     println!("{} {s}", if ok { "✓" } else { "✗" });
+                    logs.push(s);
                 }
                 Msg::Code(i, c) => println!("----- code agent {i} ({} lignes) -----\n{c}", c.lines().count()),
                 Msg::StepDone(s) => steps.push(s),
                 _ => {}
             }
         }
-        println!("étapes réussies : {steps:?}, erreurs de syntaxe corrigées : {bad_syntax}");
+        (steps, logs)
+    }
+
+    /// Tout le trajet, sans internet : fausse IA (serveur HTTP local) + faux Studio MCP.
+    /// Le premier test du jeu montre une erreur : l'agent doit la recevoir et corriger.
+    #[test]
+    fn pipeline_with_fake_ai_and_fake_studio() {
+        let server = tiny_http::Server::http("127.0.0.1:34992").unwrap();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                let answer = if body.contains("CHEF DE PROJET") {
+                    r#"{"map": "une plateforme", "ui": "", "scripts": "un score"}"#.to_string()
+                } else {
+                    "```lua\nlocal p = Instance.new(\"Part\")\np.Parent = workspace\nreturn \"créé\"\n```".to_string()
+                };
+                let resp = json!({"choices": [{"message": {"content": answer}}]}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp));
+            }
+        });
+        let cfg = AiConfig { url: "http://127.0.0.1:34992/v1/chat/completions".into(), key: String::new(), model: "faux".into() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_pipeline(cfg, "un obby".into(), Bridge::default(), Some(crate::mcp::tests::fake()), tx);
+        let (steps, logs) = drain(rx);
+        assert_eq!(steps, vec![0, 2], "map et scripts réussis, interface sans tâche");
+        assert!(logs.iter().any(|l| l.contains("pendant le test du jeu") && l.contains("leaderstats")), "{logs:?}");
+    }
+
+    /// Tout le trajet avec la vraie IA gratuite, la vraie doc Roblox et le faux Studio MCP :
+    /// `cargo test live_pipeline -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_pipeline() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = "Une plateforme avec 5 pièces à ramasser et un compteur de score".to_string();
+        run_pipeline(AiConfig::default(), req, Bridge::default(), Some(crate::mcp::tests::fake()), tx);
+        let (steps, logs) = drain(rx);
+        let syntax = logs.iter().filter(|l| l.contains("syntaxe")).count();
+        println!("étapes réussies : {steps:?}, erreurs de syntaxe corrigées : {syntax}");
         assert!(!steps.is_empty());
     }
 

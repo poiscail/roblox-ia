@@ -3,6 +3,8 @@
 
 mod ai;
 mod bridge;
+mod docs;
+mod mcp;
 mod projects;
 mod roblox;
 mod theme;
@@ -204,8 +206,8 @@ impl App {
     }
 
     fn start_agents(&mut self) {
-        if self.bridge.studio_connected().is_none() {
-            self.log.push((false, "Agents : connecte d'abord Studio (plugin installé + place ouverte).".into()));
+        if self.bridge.studio_connected().is_none() && mcp::bat_path().is_none() {
+            self.log.push((false, "Agents : connecte d'abord Studio (serveur MCP activé, ou plugin installé + place ouverte).".into()));
             self.page = Page::Log;
             return;
         }
@@ -213,7 +215,21 @@ impl App {
         self.agent_state = Default::default();
         self.agent_code = Default::default();
         let (cfg, req, bridge, tx) = (self.saved.ai.clone(), self.request.clone(), self.bridge.clone(), self.tx.clone());
-        std::thread::spawn(move || ai::run_pipeline(cfg, req, bridge, tx));
+        std::thread::spawn(move || {
+            // Le serveur MCP officiel de Studio d'abord ; le plugin maison sinon.
+            let mcp = match mcp::bat_path().map(|_| mcp::Mcp::connect_official()) {
+                Some(Ok(m)) => {
+                    let _ = tx.send(Msg::Log(true, format!("Mode MCP officiel de Studio{}", if m.can_playtest() { " (avec test du jeu)" } else { "" })));
+                    Some(m)
+                }
+                Some(Err(e)) => {
+                    let _ = tx.send(Msg::Log(false, format!("MCP de Studio indisponible ({e}) : plugin maison utilisé")));
+                    None
+                }
+                None => None,
+            };
+            ai::run_pipeline(cfg, req, bridge, mcp, tx)
+        });
     }
 
     fn search_catalog(&mut self) {
@@ -308,6 +324,8 @@ impl App {
                 ui.label(RichText::new(title).strong());
             });
             ui.label(RichText::new(detail).color(MUTED).small());
+            let mode = if mcp::bat_path().is_some() { "Mode : MCP officiel de Studio" } else { "Mode : plugin maison" };
+            ui.label(RichText::new(mode).color(BLUE).small());
             ui.add_space(8.0);
             if ui.add(egui::Button::new("Installer le plugin").wrap_mode(egui::TextWrapMode::Extend).min_size(egui::vec2(ui.available_width(), 30.0))).clicked() {
                 self.install_plugin();

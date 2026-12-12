@@ -1,0 +1,191 @@
+//! Client du serveur MCP officiel de Roblox Studio (`%LOCALAPPDATA%\Roblox\mcp.bat`, en stdio),
+//! via la crate officielle `rmcp`. Studio ne publie pas les paramètres de ses outils :
+//! on les lit dans leur schéma (tools/list) au lieu de les deviner.
+//! Marche aussi avec l'ancien serveur open source (outils run_code, start_stop_play…).
+
+use rmcp::model::{CallToolRequestParams, Tool};
+use rmcp::service::RunningService;
+use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+/// Le lanceur que Studio installe quand « Enable Studio as MCP server » est actif.
+pub fn bat_path() -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox").join("mcp.bat");
+    p.exists().then_some(p)
+}
+
+pub struct Mcp {
+    rt: tokio::runtime::Runtime,
+    client: RunningService<RoleClient, ()>,
+    tools: Vec<Tool>,
+    studio_id: Option<Value>,
+}
+
+impl Mcp {
+    /// Le serveur intégré à Studio, s'il est installé.
+    pub fn connect_official() -> Result<Self, String> {
+        let bat = bat_path().ok_or("serveur MCP de Studio absent (Studio non installé ou option désactivée)")?;
+        Self::connect("cmd.exe", &["/c".to_string(), bat.display().to_string()])
+    }
+
+    pub fn connect(program: &str, args: &[String]) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
+        let (client, tools) = rt.block_on(async {
+            let cmd = tokio::process::Command::new(program).configure(|c| {
+                c.args(args);
+                #[cfg(windows)]
+                c.creation_flags(0x0800_0000); // pas de fenêtre console
+            });
+            let client = ().serve(TokioChildProcess::new(cmd).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
+            let tools = client.list_all_tools().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((client, tools))
+        })?;
+        let mut mcp = Self { rt, client, tools, studio_id: None };
+        // Serveur intégré : chaque outil demande quel Studio viser.
+        if mcp.find(&["list_roblox_studios"]).is_some() {
+            let out = mcp.call("list_roblox_studios", Map::new())?;
+            mcp.studio_id = serde_json::from_str::<Value>(&out).ok().as_ref().and_then(find_id);
+            if mcp.studio_id.is_none() {
+                return Err(format!("aucun Studio ouvert trouvé par le serveur MCP : {out}"));
+            }
+        }
+        Ok(mcp)
+    }
+
+    fn find(&self, names: &[&str]) -> Option<&Tool> {
+        names.iter().find_map(|n| self.tools.iter().find(|t| t.name == *n))
+    }
+
+    /// Appelle un outil et renvoie son texte ; une erreur de l'outil devient Err.
+    pub fn call(&self, name: &str, args: Map<String, Value>) -> Result<String, String> {
+        let params = CallToolRequestParams::new(name.to_string()).with_arguments(args);
+        let r = self
+            .rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(120), self.client.call_tool(params)).await })
+            .map_err(|_| format!("{name} : pas de réponse de Studio"))?
+            .map_err(|e| format!("{name} : {e}"))?;
+        let text = r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n");
+        if r.is_error == Some(true) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    /// Construit les arguments d'après le schéma de l'outil : `wanted` donne, pour chaque valeur,
+    /// les noms de paramètre possibles ; studio_id et datamodel_type sont remplis tout seuls.
+    fn args_for(&self, tool: &Tool, wanted: &[(&[&str], &str)]) -> Map<String, Value> {
+        let props = tool.input_schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut args = Map::new();
+        for (name, schema) in &props {
+            let value = if name == "studio_id" {
+                self.studio_id.clone()
+            } else if name == "datamodel_type" {
+                Some(pick(schema, "Edit"))
+            } else {
+                wanted.iter().find(|(aliases, _)| aliases.contains(&name.as_str())).map(|(_, v)| pick(schema, v))
+            };
+            if let Some(v) = value {
+                args.insert(name.clone(), v);
+            }
+        }
+        args
+    }
+
+    pub fn run_luau(&self, code: &str) -> Result<String, String> {
+        let tool = self.find(&["execute_luau", "run_code"]).ok_or("le serveur MCP n'a pas d'outil pour lancer du Luau")?;
+        let args = self.args_for(tool, &[(&["code", "luau", "source", "script", "command"], code)]);
+        self.call(&tool.name.clone(), args)
+    }
+
+    pub fn can_playtest(&self) -> bool {
+        self.find(&["start_stop_play"]).is_some() && self.find(&["get_console_output"]).is_some()
+    }
+
+    /// Lance le jeu `secs` secondes, l'arrête, et renvoie les erreurs apparues dans la console.
+    pub fn playtest(&self, secs: u64) -> Result<Vec<String>, String> {
+        let play = self.find(&["start_stop_play"]).ok_or("pas d'outil de test")?.clone();
+        let console = self.find(&["get_console_output"]).ok_or("pas d'outil console")?.clone();
+        let mode = |v: &str| self.args_for(&play, &[(&["mode", "action", "state", "play_mode"], v)]);
+        let read = || self.call(&console.name, self.args_for(&console, &[]));
+        let before = read().unwrap_or_default();
+        self.call(&play.name, mode("start_play"))?;
+        std::thread::sleep(Duration::from_secs(secs));
+        let after = read();
+        let _ = self.call(&play.name, mode("stop"));
+        let after = after?;
+        Ok(console_errors(after.strip_prefix(before.as_str()).unwrap_or(&after)))
+    }
+}
+
+/// Valeur d'un paramètre : si le schéma impose une liste (enum), prend l'entrée qui ressemble à `v`.
+fn pick(schema: &Value, v: &str) -> Value {
+    let key = v.split('_').next().unwrap_or(v).to_lowercase();
+    match schema.get("enum").and_then(Value::as_array) {
+        Some(list) => list
+            .iter()
+            .find(|e| e.as_str().is_some_and(|s| s.to_lowercase().contains(&key)))
+            .cloned()
+            .unwrap_or_else(|| json!(v)),
+        None => json!(v),
+    }
+}
+
+/// Premier identifiant de Studio dans la réponse de list_roblox_studios.
+fn find_id(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(m) => ["studio_id", "studioId", "id"]
+            .iter()
+            .find_map(|k| m.get(*k).filter(|x| x.is_string() || x.is_number()).cloned())
+            .or_else(|| m.values().find_map(find_id)),
+        Value::Array(a) => a.iter().find_map(find_id),
+        _ => None,
+    }
+}
+
+/// Lignes de console qui signalent une erreur de script.
+pub fn console_errors(console: &str) -> Vec<String> {
+    console
+        .lines()
+        .filter(|l| {
+            let l = l.to_lowercase();
+            l.contains("error") || l.contains("erreur") || l.contains("attempt to") || l.contains("is not a valid member") || l.contains("stack begin")
+        })
+        .take(10)
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Faux serveur MCP de Studio (script Python dans tests/) : outils du serveur intégré.
+    pub fn fake() -> Mcp {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_studio_mcp.py");
+        Mcp::connect("python", &["-I".into(), script.into()]).expect("faux serveur MCP")
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(pick(&json!({"enum": ["Edit", "Client", "Server"]}), "Edit"), json!("Edit"));
+        assert_eq!(pick(&json!({"enum": ["start_play", "stop", "run_server"]}), "stop"), json!("stop"));
+        assert_eq!(pick(&json!({"type": "string"}), "Edit"), json!("Edit"));
+        assert_eq!(find_id(&json!({"studios": [{"name": "A", "studio_id": "abc"}]})), Some(json!("abc")));
+        let errs = console_errors("Bonjour\nWorkspace.Coin.Script:3: attempt to index nil with 'Parent'\nok");
+        assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn talks_to_fake_studio() {
+        let m = fake();
+        assert_eq!(m.studio_id, Some(json!("studio-1")));
+        assert_eq!(m.run_luau("return 'ok'").unwrap(), "exécuté en Edit sur studio-1 : return 'ok'");
+        assert!(m.can_playtest());
+        let errs = m.playtest(0).unwrap();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(m.run_luau("CRASH").is_err());
+    }
+}
