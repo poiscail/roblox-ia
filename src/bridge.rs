@@ -5,7 +5,7 @@
 //! Tout reste sur la machine : le serveur n'écoute que sur 127.0.0.1.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -37,6 +37,8 @@ struct Inner {
     results: Vec<CommandResult>,
     last_poll: Option<Instant>,
     place_name: String,
+    /// Ordres dont un agent attend lui-même la réponse.
+    waiting: HashSet<u64>,
 }
 
 /// État partagé entre l'interface et le serveur HTTP.
@@ -57,7 +59,38 @@ impl Bridge {
 
     /// Récupère les résultats arrivés depuis le dernier appel.
     pub fn take_results(&self) -> Vec<CommandResult> {
-        std::mem::take(&mut self.inner.lock().unwrap().results)
+        let mut s = self.inner.lock().unwrap();
+        let all = std::mem::take(&mut s.results);
+        let (mine, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| s.waiting.contains(&r.id));
+        s.results = mine;
+        rest
+    }
+
+    /// Envoie un ordre et attend sa réponse (pour les agents, hors interface).
+    pub fn send_and_wait(&self, kind: &str, args: serde_json::Value, timeout_s: u64) -> Option<CommandResult> {
+        let id = {
+            let mut s = self.inner.lock().unwrap();
+            s.next_id += 1;
+            let id = s.next_id;
+            s.waiting.insert(id);
+            s.queue.push_back(Command { id, kind: kind.to_string(), args });
+            id
+        };
+        let start = Instant::now();
+        while start.elapsed().as_secs() < timeout_s {
+            {
+                let mut s = self.inner.lock().unwrap();
+                if let Some(i) = s.results.iter().position(|r| r.id == id) {
+                    s.waiting.remove(&id);
+                    return Some(s.results.remove(i));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let mut s = self.inner.lock().unwrap();
+        s.waiting.remove(&id);
+        s.queue.retain(|c| c.id != id);
+        None
     }
 
     /// Studio est considéré connecté s'il a interrogé l'appli il y a moins de 3 s.
@@ -143,6 +176,23 @@ mod tests {
         assert_eq!(b.send("ping", serde_json::json!({})), 1);
         assert_eq!(b.send("ping", serde_json::json!({})), 2);
         assert!(b.studio_connected().is_none());
+    }
+
+    #[test]
+    fn agent_waits_for_its_own_result() {
+        let b = Bridge::default();
+        let fake_studio = b.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut s = fake_studio.inner.lock().unwrap();
+            let cmd = s.queue.pop_front().unwrap();
+            s.results.push(CommandResult { id: cmd.id, ok: true, message: "fait".into() });
+        });
+        // L'interface ne doit pas voler la réponse attendue par l'agent.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let r = b.send_and_wait("run_code", serde_json::json!({}), 5).unwrap();
+        assert!(b.take_results().is_empty());
+        assert_eq!(r.message, "fait");
     }
 }
 

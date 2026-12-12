@@ -52,6 +52,27 @@ handlers.create_part = function(args)
 	return "pièce « " .. part.Name .. " » créée dans Workspace"
 end
 
+-- Insère un objet du Creator Store devant la caméra et le sélectionne.
+handlers.insert_asset = function(args)
+	local id = tonumber(args.id)
+	if not id then
+		error("ID d'objet invalide")
+	end
+	local objects = game:GetObjects("rbxassetid://" .. id)
+	local camera = workspace.CurrentCamera
+	local spot = if camera then camera.CFrame.Position + camera.CFrame.LookVector * 30 else Vector3.new(0, 5, 0)
+	local names = {}
+	for _, obj in objects do
+		obj.Parent = workspace
+		if obj:IsA("PVInstance") then
+			obj:PivotTo(CFrame.new(spot))
+		end
+		table.insert(names, obj.Name)
+	end
+	game:GetService("Selection"):Set(objects)
+	return "inséré : " .. table.concat(names, ", ")
+end
+
 handlers.run_code = function(args)
 	local fn, compileErr = loadstring(tostring(args.code or ""))
 	if not fn then

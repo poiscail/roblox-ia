@@ -1,0 +1,173 @@
+//! API publiques de Roblox (sans compte) : recherche dans le Creator Store et stats des jeux.
+
+use serde_json::Value;
+use std::time::Duration;
+
+/// Catégories du Creator Store (identifiants de l'API toolbox).
+pub const CATEGORIES: [(&str, u32); 4] = [("Modèles", 10), ("Meshes", 40), ("Images", 13), ("Plugins", 38)];
+
+#[derive(Clone, Debug)]
+pub struct Asset {
+    pub id: u64,
+    pub name: String,
+    pub creator: String,
+    pub verified: bool,
+    pub up_percent: Option<i64>,
+    pub votes: i64,
+    pub free: bool,
+    pub has_scripts: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GameStats {
+    pub name: String,
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub visits: u64,
+    pub playing: u64,
+    pub favorites: u64,
+    pub up: u64,
+    pub down: u64,
+    pub created: String,
+    pub updated: String,
+}
+
+impl GameStats {
+    pub fn like_percent(&self) -> Option<u64> {
+        let total = self.up + self.down;
+        (total > 0).then(|| self.up * 100 / total)
+    }
+}
+
+fn get(url: &str) -> Result<Value, String> {
+    ureq::get(url)
+        .timeout(Duration::from_secs(20))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())
+}
+
+pub fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub fn search(keyword: &str, category: u32) -> Result<Vec<Asset>, String> {
+    let list = get(&format!(
+        "https://apis.roblox.com/toolbox-service/v1/marketplace/{category}?keyword={}&limit=30",
+        url_encode(keyword)
+    ))?;
+    let ids: Vec<String> = list["data"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_u64()).map(|i| i.to_string()).collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let details = get(&format!("https://apis.roblox.com/toolbox-service/v1/items/details?assetIds={}", ids.join(",")))?;
+    Ok(parse_assets(&details))
+}
+
+pub fn parse_assets(v: &Value) -> Vec<Asset> {
+    v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            Some(Asset {
+                id: d["asset"]["id"].as_u64()?,
+                name: d["asset"]["name"].as_str().unwrap_or("?").to_string(),
+                creator: d["creator"]["name"].as_str().unwrap_or("?").to_string(),
+                verified: d["creator"]["isVerifiedCreator"].as_bool().unwrap_or(false),
+                up_percent: d["voting"]["upVotePercent"].as_i64(),
+                votes: d["voting"]["voteCount"].as_i64().unwrap_or(0),
+                free: d["fiatProduct"]["isFree"].as_bool().unwrap_or(true),
+                has_scripts: d["asset"]["hasScripts"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// `id` peut être un ID de place (celui de l'URL du jeu) ou un ID d'univers.
+pub fn game_stats(id: u64) -> Result<GameStats, String> {
+    let universe = get(&format!("https://apis.roblox.com/universes/v1/places/{id}/universe"))
+        .ok()
+        .and_then(|v| v["universeId"].as_u64())
+        .unwrap_or(id);
+    let games = get(&format!("https://games.roblox.com/v1/games?universeIds={universe}"))?;
+    let votes = get(&format!("https://games.roblox.com/v1/games/votes?universeIds={universe}")).unwrap_or(Value::Null);
+    parse_stats(&games, &votes).ok_or_else(|| format!("aucun jeu trouvé pour l'ID {id} (jeu privé ou ID faux ?)"))
+}
+
+pub fn parse_stats(games: &Value, votes: &Value) -> Option<GameStats> {
+    let g = &games["data"][0];
+    let date = |k: &str| g[k].as_str().unwrap_or("").chars().take(10).collect::<String>();
+    Some(GameStats {
+        universe_id: g["id"].as_u64()?,
+        name: g["name"].as_str().unwrap_or("?").to_string(),
+        place_id: g["rootPlaceId"].as_u64().unwrap_or(0),
+        visits: g["visits"].as_u64().unwrap_or(0),
+        playing: g["playing"].as_u64().unwrap_or(0),
+        favorites: g["favoritedCount"].as_u64().unwrap_or(0),
+        up: votes["data"][0]["upVotes"].as_u64().unwrap_or(0),
+        down: votes["data"][0]["downVotes"].as_u64().unwrap_or(0),
+        created: date("created"),
+        updated: date("updated"),
+    })
+}
+
+/// 1234567 -> "1 234 567"
+pub fn fmt_num(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(fmt_num(1234567), "1 234 567");
+        assert_eq!(fmt_num(12), "12");
+        assert_eq!(url_encode("arbre rouge"), "arbre%20rouge");
+    }
+
+    #[test]
+    fn parses_api_json() {
+        let a = parse_assets(&json!({"data":[{"asset":{"id":5,"name":"Tree","hasScripts":false},
+            "creator":{"name":"Bob","isVerifiedCreator":true},"voting":{"upVotePercent":95,"voteCount":7000},
+            "fiatProduct":{"isFree":true}}]}));
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].id, a[0].up_percent, a[0].free), (5, Some(95), true));
+
+        let s = parse_stats(
+            &json!({"data":[{"id":1,"rootPlaceId":2,"name":"Jeu","visits":100,"playing":3,"favoritedCount":4,
+                "created":"2020-04-21T02:15:38Z","updated":"2026-12-12T03:06:33Z"}]}),
+            &json!({"data":[{"upVotes":90,"downVotes":10}]}),
+        )
+        .unwrap();
+        assert_eq!((s.visits, s.like_percent(), s.created.as_str()), (100, Some(90), "2020-04-21"));
+        assert!(parse_stats(&json!({"data":[]}), &Value::Null).is_none());
+    }
+
+    /// En vrai sur internet : `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn live_api() {
+        let a = search("tree", 10).unwrap();
+        assert!(!a.is_empty());
+        let s = game_stats(4924922222).unwrap();
+        assert!(s.visits > 0, "{s:?}");
+    }
+}
