@@ -8,6 +8,7 @@ mod mcp;
 mod modeles3d;
 mod projects;
 mod roblox;
+mod sauvegarde;
 mod theme;
 
 use bridge::Bridge;
@@ -67,6 +68,8 @@ pub enum Msg {
     Tree(usize, String, Result<String, String>),
     /// Fin d'un tour de chat de la page Projet.
     Chat(usize, String, ai::Turn),
+    /// (position du projet, son nom, ID de la sauvegarde remise, résultat).
+    Restored(usize, String, String, Result<String, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -127,6 +130,8 @@ struct App {
     // Projet
     chat_input: String,
     new_decision: String,
+    /// Travail dont l'annulation attend une confirmation (page Projet).
+    confirm_undo: Option<usize>,
     tree_busy: bool,
 }
 
@@ -184,6 +189,7 @@ impl App {
             model_busy: false,
             chat_input: String::new(),
             new_decision: String::new(),
+            confirm_undo: None,
             tree_busy: false,
         };
         app.refresh_all_stats();
@@ -272,6 +278,17 @@ impl App {
                 if !turn.decision.is_empty() {
                     p.add_decision(&turn.decision);
                     p.add_chat("chef", "", &format!("Décision retenue : {}", turn.decision));
+                }
+            }
+            Msg::Restored(i, name, id, r) => {
+                self.agents_busy = false;
+                let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) else { return };
+                match r {
+                    Ok(out) => {
+                        p.mark_undone(&id);
+                        p.add_chat("chef", "", &format!("Annulé : {out}. Les travaux faits depuis sont défaits aussi."));
+                    }
+                    Err(e) => p.add_chat("chef", "", &format!("Annulation impossible : {e}")),
                 }
             }
             Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
@@ -540,7 +557,7 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Si Studio renvoie une erreur, l'agent corrige son code une fois. Tout s'annule avec Ctrl+Z dans Studio.").color(MUTED).small());
+        ui.label(RichText::new("Si Studio renvoie une erreur, l'agent corrige son code une fois. Chaque travail s'annule depuis la page Projet (copie de sauvegarde prise avant).").color(MUTED).small());
     }
 
     /// Lit l'arbre de la place ouverte dans Studio pour le jeu actif.
@@ -589,6 +606,19 @@ impl App {
         });
     }
 
+    /// Remet la place comme avant le travail `k` du jeu actif (dans un thread).
+    fn undo_work(&mut self, k: usize) {
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get(i) else { return };
+        let Some(id) = p.work.get(k).map(|w| w.backup.clone()).filter(|b| !b.is_empty()) else { return };
+        self.agents_busy = true;
+        let (name, bridge, tx) = (p.name.clone(), self.bridge.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let mcp = if mcp::bat_path().is_some() { connect_studio(&tx) } else { None };
+            let _ = tx.send(Msg::Restored(i, name, id.clone(), sauvegarde::restore(&bridge, &mcp, &id)));
+        });
+    }
+
     fn page_project(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Projet", "La mémoire du jeu : plan, place, décisions, travail des agents, et le chat avec le chef.");
         ui.horizontal(|ui| {
@@ -607,7 +637,8 @@ impl App {
         ui.add_space(8.0);
         let busy = self.agents_busy;
         let tree_busy = self.tree_busy;
-        let (mut send, mut refresh) = (false, false);
+        let (mut send, mut refresh, mut undo) = (false, false, None);
+        let confirm_undo = &mut self.confirm_undo;
         let Some(p) = self.saved.projects.get_mut(self.saved.current) else { return };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Chat
@@ -711,9 +742,26 @@ impl App {
                     egui::CollapsingHeader::new(format!("{agent} ({})", list.len())).id_salt(("travail", agent)).show(ui, |ui| {
                         for (k, w) in list {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(if w.applied { "appliqué" } else { "erreur" }).color(if w.applied { GREEN } else { RED }).small());
+                                let (state, color) = match (w.undone, w.applied) {
+                                    (true, _) => ("annulé", MUTED),
+                                    (_, true) => ("appliqué", GREEN),
+                                    _ => ("erreur", RED),
+                                };
+                                ui.label(RichText::new(state).color(color).small());
                                 ui.label(RichText::new(&w.date).color(MUTED).small());
                                 ui.label(&w.task);
+                                if !w.backup.is_empty() && !w.undone && !busy {
+                                    if *confirm_undo == Some(k) {
+                                        if ui.small_button("Confirmer l'annulation").on_hover_text("Les travaux faits après celui-ci sont défaits aussi.").clicked() {
+                                            undo = Some(k);
+                                        }
+                                        if ui.small_button("Non").clicked() {
+                                            *confirm_undo = None;
+                                        }
+                                    } else if ui.small_button("Annuler").on_hover_text("Remet la place comme juste avant ce travail.").clicked() {
+                                        *confirm_undo = Some(k);
+                                    }
+                                }
                             });
                             ui.label(RichText::new(&w.summary).color(MUTED).small());
                             if !w.code.is_empty() {
@@ -734,6 +782,10 @@ impl App {
         }
         if refresh {
             self.refresh_tree();
+        }
+        if let Some(k) = undo {
+            self.confirm_undo = None;
+            self.undo_work(k);
         }
     }
 

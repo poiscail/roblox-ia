@@ -21,6 +21,8 @@ Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPD
 
 Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Map, Interface, Scripts, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
 
+**Annuler un travail** : avant que chaque agent touche à la place, l'appli en range une copie dans `ServerStorage/RobloxIA_Sauvegardes` (les 5 dernières sont gardées et enregistrées avec la place ; les scripts n'y tournent pas). Dans « Travail des agents », le bouton **Annuler** remet la place comme juste avant ce travail : les travaux faits après sont défaits aussi. Sont copiés : Workspace (sauf caméra), terrain, Lighting (objets et réglages principaux), ReplicatedStorage, ServerScriptService, ServerStorage, StarterGui, StarterPack, SoundService et les scripts de StarterPlayer.
+
 ## Activer le serveur MCP de Studio (recommandé)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).

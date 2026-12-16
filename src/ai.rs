@@ -400,6 +400,11 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
         }
         let mut work = Work { agent: agent.name.into(), task: task.clone(), ..Default::default() };
         log(true, format!("{} : {task}", agent.name));
+        // Copie de la place avant d'y toucher, pour pouvoir annuler ce travail (page Projet).
+        match crate::sauvegarde::snapshot(&bridge, &mcp) {
+            Ok(id) => work.backup = id,
+            Err(e) => log(false, format!("{} : sauvegarde impossible ({e}), ce travail ne pourra pas être annulé", agent.name)),
+        }
         // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
         let doc = crate::docs::for_agent(&format!("{request} {task}"), agent.classes);
         let system = if doc.is_empty() { format!("{}\n{RULES}", agent.prompt) } else { format!("{}\n{RULES}\n\n{doc}", agent.prompt) };
