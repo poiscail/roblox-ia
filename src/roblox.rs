@@ -155,11 +155,13 @@ pub fn parse_stats(games: &Value, votes: &Value) -> Option<GameStats> {
 }
 
 /// Métriques demandées à l'API Analytics : (nom API, libellé).
-pub const METRICS: [(&str, &str); 4] = [
+pub const METRICS: [(&str, &str); 6] = [
     ("DailyActiveUsers", "Joueurs par jour"),
     ("ForwardD1Retention", "Reviennent le lendemain"),
     ("ForwardD7Retention", "Reviennent 7 jours après"),
     ("DailyRevenue", "Robux gagnés par jour"),
+    ("AverageSessionLengthMinutes", "Minutes par partie"),
+    ("PayingUsersCVR", "Part des joueurs qui achètent"),
 ];
 
 /// Une série : (jour AAAA-MM-JJ, valeur).

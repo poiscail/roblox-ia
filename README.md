@@ -4,7 +4,7 @@ Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directe
 
 - **Agents IA** : tu décris ton jeu, un chef de projet découpe le travail, puis trois agents (Map, Interface, Scripts) écrivent chacun leur code Luau et l'envoient dans Studio. Si Studio renvoie une erreur, l'agent corrige une fois.
 - **Catalogue** : recherche dans le Creator Store (modèles, meshes, images, plugins) et insertion en un clic dans Studio.
-- **Mes jeux** : avancement de chaque jeu (Map, Interface, Scripts, Tests, Publication, coché automatiquement par les agents) et stats Roblox une fois publié (visites, joueurs en ligne, favoris, j'aime).
+- **Mes jeux** : avancement de chaque jeu (Map, Interface, Scripts, Tests, Publication, coché automatiquement par les agents) et stats Roblox une fois publié (visites, joueurs en ligne, favoris, j'aime). Le bouton « Conseils d'équilibrage » demande à l'agent Équilibrage des réglages chiffrés (difficulté, prix, récompenses) tirés de ces stats ; « Donner aux agents » en fait une demande pour les agents.
 - **Studio** : passe par le serveur MCP officiel de Studio s'il est activé (avec test automatique du jeu : l'agent lit les erreurs de la console et corrige), sinon par le plugin maison.
 - **Doc Roblox** : chaque agent reçoit les extraits utiles de la doc officielle pour IA (best-practices.json, index de l'API), gardée en cache dans `%LOCALAPPDATA%\RobloxIA\docs`.
 - **Réglages** : l'IA utilisée. Pollinations par défaut (gratuit, sans clé) ; Groq ou Gemini (clé gratuite) ; Ollama (local).
@@ -52,6 +52,7 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
+- `src/equilibrage.rs` : agent Équilibrage (stats → réglages proposés).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
 - `src/projects.rs` : jeux suivis et réglages, sauvés dans `%APPDATA%\RobloxIA\donnees.json`.

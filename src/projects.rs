@@ -29,6 +29,8 @@ pub struct Project {
     pub decisions: Vec<Decision>,
     pub work: Vec<Work>,
     pub chat: Vec<ChatMsg>,
+    /// Derniers réglages proposés par l'agent Équilibrage.
+    pub balance: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
