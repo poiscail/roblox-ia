@@ -1,4 +1,6 @@
-# Roblox IA
+<img src="logo.png" alt="" width="96">
+
+# Brickmind
 
 Appli de bureau en Rust qui pilote Roblox Studio. Étape 1 : le socle (l'appli parle à Studio).
 
