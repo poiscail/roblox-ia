@@ -5,6 +5,7 @@ mod ai;
 mod docs;
 mod gameplan;
 mod evenements;
+mod equilibrage;
 mod mcp;
 mod modeles3d;
 mod projects;
@@ -80,6 +81,8 @@ pub enum Msg {
     Reference(usize, String, Result<references::Reference, String>),
     /// (position du projet, son nom, travail de l'agent Événements).
     Event(usize, String, projects::Work),
+    /// (position du projet, son nom, réglages proposés par l'agent Équilibrage).
+    Balance(usize, String, Result<Vec<String>, String>),
 }
 
 /// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
@@ -160,6 +163,7 @@ struct App {
     translate_busy: bool,
     /// Images de référence en cours d'analyse.
     refs_busy: usize,
+    balance_busy: bool,
 }
 
 impl App {
@@ -219,6 +223,7 @@ impl App {
             translation: None,
             translate_busy: false,
             refs_busy: 0,
+            balance_busy: false,
         };
         app.refresh_all_stats();
         app
@@ -265,6 +270,17 @@ impl App {
                 self.catalog_busy = false;
             }
             Msg::Publish(e) => self.handle_publish(e),
+            Msg::Balance(i, name, r) => {
+                self.balance_busy = false;
+                match r {
+                    Ok(list) => {
+                        if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                            p.balance = list;
+                        }
+                    }
+                    Err(e) => self.log.push((false, format!("Agent Équilibrage : {e}"))),
+                }
+            }
             Msg::Stats(i, id, r) => {
                 if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.roblox_id.trim() == id) {
                     if let Ok(s) = &r {
@@ -1080,6 +1096,9 @@ impl App {
         let mut delete = None;
         let mut refresh = None;
         let mut deep = None;
+        let mut balance = None;
+        let mut give = None;
+        let balance_busy = self.balance_busy;
         let has_key = !self.saved.analytics_key.trim().is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             publier::compare_view(ui, &self.saved.projects);
@@ -1138,6 +1157,22 @@ impl App {
                                 }
                                 Some(Ok(series)) => analytics_view(ui, i, series),
                             }
+                            ui.horizontal(|ui| {
+                                if balance_busy {
+                                    ui.spinner();
+                                    ui.label(RichText::new("L'agent Équilibrage lit les chiffres…").color(MUTED).small());
+                                } else if ui.small_button("⚖ Conseils d'équilibrage").on_hover_text("L'IA lit ces stats et propose des réglages : difficulté, prix, récompenses.").clicked() {
+                                    balance = Some(i);
+                                }
+                            });
+                            for b in &p.balance {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("Donner aux agents").clicked() {
+                                        give = Some((i, b.clone()));
+                                    }
+                                    ui.label(RichText::new(b).small());
+                                });
+                            }
                         }
                     }
                     ui.add(egui::TextEdit::singleline(&mut p.notes).desired_width(f32::INFINITY).hint_text("Notes : prochaine chose à faire…"));
@@ -1147,6 +1182,14 @@ impl App {
         });
         if let Some(i) = refresh {
             self.refresh_stats(i);
+        }
+        if let Some(i) = balance {
+            self.ask_balance(i);
+        }
+        if let Some((i, b)) = give {
+            self.saved.current = i;
+            self.request = format!("Réglage d'équilibrage à appliquer au jeu existant (ne reconstruis pas le reste) : {b}");
+            self.page = Page::Agents;
         }
         if let Some((i, universe)) = deep {
             let (key, tx) = (self.saved.analytics_key.clone(), self.tx.clone());
@@ -1165,6 +1208,22 @@ impl App {
             }
             self.refresh_all_stats();
         }
+    }
+
+    /// Agent Équilibrage : envoie le plan et les stats du jeu à l'IA, réponse dans Msg::Balance.
+    fn ask_balance(&mut self, i: usize) {
+        let Some(p) = self.saved.projects.get(i) else { return };
+        let Some(Ok(stats)) = &p.stats else { return };
+        let analytics = match &p.analytics {
+            Some(Ok(series)) => Some(series.clone()),
+            _ => None,
+        };
+        let facts = equilibrage::facts(stats, analytics.as_deref());
+        let (cfg, context, name, tx) = (self.saved.ai.clone(), p.context(), p.name.clone(), self.tx.clone());
+        self.balance_busy = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Balance(i, name, equilibrage::advise(&cfg, &context, &facts)));
+        });
     }
 
     /// Teste une seule IA (sans bascule), résultat dans le journal.
@@ -1551,13 +1610,14 @@ fn analytics_view(ui: &mut egui::Ui, i: usize, series: &[roblox::Series]) {
     // La rétention peut arriver en fraction (0,25) ou en pourcentage (25).
     let pct = |v: f64| if v <= 1.0 { v * 100.0 } else { v };
     let get = |k: usize| series.get(k).cloned().unwrap_or_default();
-    let (dau, d1, d7, rev) = (get(0), get(1), get(2), get(3));
+    let (dau, d1, d7, rev, minutes) = (get(0), get(1), get(2), get(3), get(4));
     ui.horizontal_wrapped(|ui| {
         let tiles = [
             ("Joueurs hier", dau.last().map(|p| fmt_num(p.1 as u64)).unwrap_or("—".into())),
             ("Moyenne / jour", avg(&dau).map(|v| fmt_num(v as u64)).unwrap_or("—".into())),
             ("Reviennent J+1", avg(&d1).map(|v| format!("{:.0} %", pct(v))).unwrap_or("—".into())),
             ("Reviennent J+7", avg(&d7).map(|v| format!("{:.0} %", pct(v))).unwrap_or("—".into())),
+            ("Minutes / partie", avg(&minutes).map(|v| format!("{v:.1}")).unwrap_or("—".into())),
             ("Robux (30 j)", if rev.is_empty() { "—".into() } else { fmt_num(rev.iter().map(|p| p.1).sum::<f64>() as u64) }),
         ];
         for (label, value) in tiles {

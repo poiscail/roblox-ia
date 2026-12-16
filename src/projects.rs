@@ -42,6 +42,8 @@ pub struct Project {
     pub description: String,
     /// Images de référence et le style qu'on en a tiré.
     pub references: Vec<crate::references::Reference>,
+    /// Derniers réglages proposés par l'agent Équilibrage.
+    pub balance: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
