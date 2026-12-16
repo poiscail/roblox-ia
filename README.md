@@ -56,6 +56,14 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 ## Traduction
 
 Page « Traduction » : choisis les langues (codes Roblox, ex. `en, es, pt, de`). L'agent lit les textes des interfaces de `StarterGui`, les fait traduire par l'IA et les range dans `LocalizationService > RobloxIA_Traductions` : Roblox affiche alors chaque texte dans la langue du joueur, sans script. Une description du jeu peut aussi être traduite, à coller dans le Creator Dashboard > Localisation. La [traduction automatique de Roblox](https://create.roblox.com/docs/production/localization/automatic-translations) reste possible en plus.
+## Événements saisonniers
+
+Page « Événements » : choisis Nouvel An, Saint-Valentin, Pâques, Été, Halloween ou Noël (le prochain est présélectionné), ajoute une idée si tu veux, puis « Préparer l'événement ».
+
+- L'IA crée le décor et une petite activité (objets à ramasser…) dans un dossier `Evenement_<Nom>_IA`, avec 3 essais si Studio renvoie une erreur.
+- L'appli range ce dossier dans ServerStorage et pose un script du même nom dans ServerScriptService : il copie le dossier dans Workspace seulement pendant les dates (heure UTC), puis l'enlève.
+- Pour tester hors dates : coche l'attribut « Forcer » du script.
+- Le travail s'ajoute à la mémoire du jeu ouvert sur la page Projet.
 
 ## Comment ça marche
 
@@ -64,6 +72,7 @@ Page « Traduction » : choisis les langues (codes Roblox, ex. `en, es, pt, de`)
 - `src/references.rs` : images de référence (style tiré par une IA qui voit).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
 - `src/traduction.rs` : agent Traduction (LocalizationTable + description).
+- `src/evenements.rs` : agent Événements (calendrier, script qui allume l'événement aux bonnes dates).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
