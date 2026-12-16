@@ -7,6 +7,7 @@
 
 use crate::bridge::Bridge;
 use crate::mcp::Mcp;
+use crate::projects::Work;
 use crate::Msg;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -379,7 +380,8 @@ pub fn make_plan(cfg: &AiConfig, request: &str, tx: &Sender<Msg>) -> Option<Vec<
 }
 
 /// Les agents construisent, chacun sa tâche du plan (éventuellement modifié par l'utilisateur).
-pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) {
+/// Renvoie le travail de chaque agent qui avait une tâche (pour la mémoire du jeu).
+pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) -> Vec<Work> {
     let log = |ok: bool, s: String| {
         let _ = tx.send(Msg::Log(ok, s));
     };
@@ -389,12 +391,14 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
 
     // Ce que les agents précédents ont créé, pour que les noms restent cohérents (ex. leaderstats, RemoteEvent).
     let mut done: Vec<String> = vec![];
+    let mut works = vec![];
     for (i, (agent, task)) in AGENTS.iter().zip(tasks).enumerate() {
         let slot = i + 1;
         if task.is_empty() {
             state(slot, "Rien à faire");
             continue;
         }
+        let mut work = Work { agent: agent.name.into(), task: task.clone(), ..Default::default() };
         log(true, format!("{} : {task}", agent.name));
         // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
         let doc = crate::docs::for_agent(&format!("{request} {task}"), agent.classes);
@@ -413,9 +417,11 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
                 Err(e) => {
                     state(slot, "Échec");
                     log(false, format!("{} : {e}", agent.name));
+                    work.summary = e;
                     break;
                 }
             };
+            work.code = code.clone();
             let _ = tx.send(Msg::Code(slot, code.clone()));
 
             // Le problème à renvoyer à l'agent, s'il y en a un.
@@ -439,6 +445,7 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
                         None => {
                             state(slot, "Studio absent");
                             log(false, format!("{} : Studio n'a pas répondu (plugin installé et place ouverte ?)", agent.name));
+                            work.summary = "Studio n'a pas répondu".into();
                             break;
                         }
                     },
@@ -465,6 +472,7 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
                             log(true, format!("{} : {out}", agent.name));
                             done.push(format!("{} : {out}", agent.name));
                             let _ = tx.send(Msg::StepDone(agent.step));
+                            (work.summary, work.applied) = (out, true);
                             break;
                         }
                         format!("Le code s'est exécuté, mais pendant le test du jeu la console a montré : {}", errors.join(" | "))
@@ -472,15 +480,120 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
                 }
             };
             log(false, format!("{} (essai {attempt}) : {problem}", agent.name));
+            work.summary = problem.clone();
             if attempt == MAX_TRIES {
                 state(slot, "Échec");
             }
             messages.push(msg("assistant", &format!("```lua\n{code}\n```")));
             messages.push(msg("user", &format!("{problem}\nCorrige et renvoie le code complet.")));
         }
+        work.date = crate::projects::now();
+        works.push(work);
     }
     log(true, "Agents : travail terminé".into());
     let _ = tx.send(Msg::PipelineEnd);
+    works
+}
+
+const CHEF_CHAT: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox et tu discutes avec son créateur. \
+    Tu connais le plan du jeu, les décisions prises, l'arbre de la place ouverte dans Studio et la conversation récente. \
+    À chaque message, soit tu réponds toi-même (question, conseil, rien à construire), soit tu confies des tâches \
+    précises aux agents : map (décor, terrain), ui (interface joueur), scripts (logique du jeu), \
+    modele3d (un objet 3D sur mesure à modéliser, rarement). Tiens compte de ce qui existe déjà dans la place. \
+    Si le créateur fixe un choix important à retenir pour la suite, résume-le dans decision (une phrase), sinon chaîne vide. \
+    Réponds UNIQUEMENT en JSON : {\"reponse\": \"ta réponse au créateur\", \"map\": \"\", \"ui\": \"\", \"scripts\": \"\", \"modele3d\": \"\", \"decision\": \"\"}.";
+
+/// Ce que le chef décide pour un message du chat.
+#[derive(Debug, PartialEq, Default)]
+pub struct ChefReply {
+    pub reply: String,
+    /// Une tâche (peut-être vide) par agent de AGENTS.
+    pub tasks: Vec<String>,
+    pub model3d: String,
+    pub decision: String,
+}
+
+/// Lit la réponse du chef. Sans JSON lisible, tout le texte devient sa réponse (rien à construire).
+pub fn parse_chef(text: &str) -> ChefReply {
+    let v: Option<Value> = match (text.find('{'), text.rfind('}')) {
+        (Some(a), Some(b)) if a < b => serde_json::from_str(&text[a..=b]).ok(),
+        _ => None,
+    };
+    let Some(v) = v else { return ChefReply { reply: text.trim().into(), tasks: vec![String::new(); AGENTS.len()], ..Default::default() } };
+    let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
+    ChefReply { reply: s("reponse"), tasks: AGENTS.iter().map(|a| s(a.key)).collect(), model3d: s("modele3d"), decision: s("decision") }
+}
+
+/// Résultat d'un tour de chat, renvoyé à l'interface.
+pub struct Turn {
+    pub reply: String,
+    pub decision: String,
+    pub works: Vec<Work>,
+}
+
+/// Un message du créateur : le chef répond ou fait travailler les agents (dans un thread à part).
+/// `studio` : faux si Studio n'est pas joignable (le chef répond, rien n'est construit).
+pub fn chat_turn(cfg: AiConfig, context: String, message: String, studio: bool, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) -> Turn {
+    let _ = tx.send(Msg::Agent(0, "Réfléchit…".into()));
+    let chef = match chat(&cfg, &[msg("system", CHEF_CHAT), msg("user", &format!("{context}\nNouveau message du créateur : {message}"))]) {
+        Ok(t) => parse_chef(&t),
+        Err(e) => {
+            let _ = tx.send(Msg::Agent(0, "Échec".into()));
+            return Turn { reply: format!("Le chef n'a pas pu répondre : {e}"), decision: String::new(), works: vec![] };
+        }
+    };
+    let _ = tx.send(Msg::Agent(0, "Plan prêt".into()));
+    let mut reply = chef.reply;
+    let mut works = vec![];
+    if chef.tasks.iter().any(|t| !t.is_empty()) {
+        if studio {
+            works = build(cfg.clone(), format!("{context}\nDemande actuelle : {message}"), chef.tasks, bridge, mcp, tx);
+        } else {
+            reply += "\n(Studio n'est pas connecté : rien n'a été construit. Ouvre une place puis renvoie ta demande.)";
+        }
+    }
+    if !chef.model3d.is_empty() {
+        let mut w = Work { agent: "Modèles 3D".into(), task: chef.model3d.clone(), date: crate::projects::now(), ..Default::default() };
+        match crate::modeles3d::generate(&cfg, &chef.model3d) {
+            Ok(m) => (w.summary, w.code, w.applied) = (format!("fichier prêt à importer (Fichier > Importer 3D) : {}", m.glb.display()), m.code, true),
+            Err(e) => w.summary = e,
+        }
+        works.push(w);
+    }
+    Turn { reply, decision: chef.decision, works }
+}
+
+/// Luau qui résume l'arbre de la place (services utiles, 3 niveaux, 150 lignes au plus).
+pub const TREE_LUAU: &str = r#"local lines = {}
+local function walk(inst, depth)
+	if #lines >= 150 then return end
+	table.insert(lines, string.rep("  ", depth) .. inst.Name .. " (" .. inst.ClassName .. ")")
+	if depth >= 3 then return end
+	local kids = inst:GetChildren()
+	for i, c in kids do
+		if i > 15 then
+			table.insert(lines, string.rep("  ", depth + 1) .. "… +" .. (#kids - 15) .. " autres")
+			break
+		end
+		walk(c, depth + 1)
+	end
+end
+for _, s in { "Workspace", "Lighting", "ReplicatedStorage", "ServerScriptService", "StarterGui", "StarterPlayer" } do
+	walk(game:GetService(s), 0)
+end
+return table.concat(lines, "\n")"#;
+
+/// Lit l'arbre de la place ouverte (MCP officiel, sinon plugin s'il est connecté).
+pub fn read_tree(bridge: &Bridge, mcp: &Option<Mcp>) -> Result<String, String> {
+    match mcp {
+        Some(m) => m.run_luau(TREE_LUAU),
+        None if bridge.studio_connected().is_none() => Err("Studio n'est pas connecté".into()),
+        None => match bridge.send_and_wait("run_code", json!({ "code": TREE_LUAU }), 30) {
+            Some(r) if r.ok => Ok(r.message),
+            Some(r) => Err(r.message),
+            None => Err("Studio n'a pas répondu".into()),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -542,6 +655,43 @@ mod tests {
         let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"scripts\": \"des pièces\"} ok").unwrap();
         assert_eq!(p, vec!["une île", "", "des pièces"]);
         assert!(parse_plan("pas de json").is_err());
+    }
+
+    #[test]
+    fn chef_reply_is_parsed() {
+        let r = parse_chef("ok {\"reponse\": \"Je m'en occupe\", \"map\": \"\", \"ui\": \"un chrono\", \"scripts\": \" \", \"decision\": \"Chrono en haut\"}");
+        assert_eq!(r.reply, "Je m'en occupe");
+        assert_eq!(r.tasks, vec!["", "un chrono", ""]);
+        assert_eq!((r.model3d.as_str(), r.decision.as_str()), ("", "Chrono en haut"));
+        // Réponse sans JSON : le chef parle simplement.
+        let r = parse_chef("Bonne idée, garde 10 niveaux.");
+        assert_eq!(r.reply, "Bonne idée, garde 10 niveaux.");
+        assert!(r.tasks.iter().all(String::is_empty) && r.tasks.len() == AGENTS.len());
+    }
+
+    #[test]
+    fn tree_script_is_valid() {
+        assert_eq!(check_syntax(TREE_LUAU), Ok(()));
+        assert!(lint(TREE_LUAU).is_empty(), "{:?}", lint(TREE_LUAU));
+    }
+
+    /// Un tour de chat sans Studio : le chef répond, la décision remonte, rien n'est construit.
+    #[test]
+    fn chat_turn_without_studio() {
+        let server = tiny_http::Server::http("127.0.0.1:34996").unwrap();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let answer = r#"{"reponse": "Je fais le chrono", "ui": "un chrono", "decision": "Chrono en haut"}"#;
+                let resp = json!({"choices": [{"message": {"content": answer}}]}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(resp));
+            }
+        });
+        let cfg = AiConfig { url: "http://127.0.0.1:34996/v1/chat/completions".into(), model: "faux".into(), ..AiConfig::default() };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let t = chat_turn(cfg, "Jeu : test".into(), "ajoute un chrono".into(), false, Bridge::default(), None, tx);
+        assert!(t.reply.starts_with("Je fais le chrono") && t.reply.contains("pas connecté"), "{}", t.reply);
+        assert_eq!(t.decision, "Chrono en haut");
+        assert!(t.works.is_empty());
     }
 
     /// Récupère les messages du pipeline et les affiche.

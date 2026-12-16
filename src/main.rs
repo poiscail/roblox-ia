@@ -5,6 +5,7 @@ mod ai;
 mod bridge;
 mod docs;
 mod mcp;
+mod modeles3d;
 mod projects;
 mod roblox;
 mod theme;
@@ -60,11 +61,19 @@ pub enum Msg {
     /// Plan du chef, à relire et modifier avant de construire.
     Plan(Vec<String>),
     Analytics(usize, u64, Result<Vec<roblox::Series>, String>),
+    Model(Result<modeles3d::Model, String>),
+    Sculta(Result<String, String>),
+    /// (position du projet, son nom, arbre de la place) : le nom évite de ranger sur le mauvais jeu.
+    Tree(usize, String, Result<String, String>),
+    /// Fin d'un tour de chat de la page Projet.
+    Chat(usize, String, ai::Turn),
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
+    Project,
     Agents,
+    Models,
     Build,
     Code,
     Catalog,
@@ -110,6 +119,15 @@ struct App {
     position: [f32; 3],
     anchored: bool,
     code: String,
+    // Modèles 3D
+    model_request: String,
+    model: Option<modeles3d::Model>,
+    model_tex: Option<egui::TextureHandle>,
+    model_busy: bool,
+    // Projet
+    chat_input: String,
+    new_decision: String,
+    tree_busy: bool,
 }
 
 impl App {
@@ -160,6 +178,13 @@ impl App {
             position: [0.0, 5.0, 0.0],
             anchored: true,
             code: "print(\"Bonjour depuis Roblox IA !\")".into(),
+            model_request: "Un coffre au trésor en bois avec des renforts dorés.".into(),
+            model: None,
+            model_tex: None,
+            model_busy: false,
+            chat_input: String::new(),
+            new_decision: String::new(),
+            tree_busy: false,
         };
         app.refresh_all_stats();
         app
@@ -201,6 +226,52 @@ impl App {
             Msg::Stats(i, id, r) => {
                 if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.roblox_id.trim() == id) {
                     p.stats = Some(r);
+                }
+            }
+            Msg::Model(r) => {
+                self.model_busy = false;
+                match r {
+                    Ok(m) => {
+                        self.info(format!("Modèle 3D prêt : {}", m.glb.display()));
+                        self.model_tex = None;
+                        self.model = Some(m);
+                    }
+                    Err(e) => self.log.push((false, format!("Agent Modèles 3D : {e}"))),
+                }
+            }
+            Msg::Sculta(r) => {
+                self.model_busy = false;
+                match r {
+                    Ok(s) => self.info(s),
+                    Err(e) => self.log.push((false, e)),
+                }
+            }
+            Msg::Tree(i, name, r) => {
+                self.tree_busy = false;
+                match r {
+                    Ok(tree) => {
+                        if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                            p.place_tree = tree;
+                            p.place_tree_date = projects::now();
+                        }
+                    }
+                    Err(e) => self.log.push((false, format!("Arbre de la place : {e}"))),
+                }
+            }
+            Msg::Chat(i, name, turn) => {
+                self.agents_busy = false;
+                let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) else { return };
+                if !turn.reply.is_empty() {
+                    p.add_chat("chef", "", &turn.reply);
+                }
+                for w in turn.works {
+                    let text = format!("{} {} : {}", if w.applied { "✔" } else { "✖" }, w.task, w.summary);
+                    p.add_chat("agent", &w.agent, &text);
+                    p.add_work(w);
+                }
+                if !turn.decision.is_empty() {
+                    p.add_decision(&turn.decision);
+                    p.add_chat("chef", "", &format!("Décision retenue : {}", turn.decision));
                 }
             }
             Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
@@ -334,7 +405,9 @@ impl App {
         ui.add_space(20.0);
 
         for (page, icon, label) in [
+            (Page::Project, "📁", "Projet"),
             (Page::Agents, "🤖", "Agents IA"),
+            (Page::Models, "◆", "Modèles 3D"),
             (Page::Catalog, "🛒", "Catalogue"),
             (Page::Games, "📊", "Mes jeux"),
             (Page::Build, "⬛", "Construire"),
@@ -468,6 +541,200 @@ impl App {
         });
         ui.add_space(8.0);
         ui.label(RichText::new("Si Studio renvoie une erreur, l'agent corrige son code une fois. Tout s'annule avec Ctrl+Z dans Studio.").color(MUTED).small());
+    }
+
+    /// Lit l'arbre de la place ouverte dans Studio pour le jeu actif.
+    fn refresh_tree(&mut self) {
+        let Some(p) = self.saved.projects.get(self.saved.current) else { return };
+        self.tree_busy = true;
+        let (i, name, bridge, tx) = (self.saved.current, p.name.clone(), self.bridge.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let mcp = if mcp::bat_path().is_some() { connect_studio(&tx) } else { None };
+            let _ = tx.send(Msg::Tree(i, name, ai::read_tree(&bridge, &mcp)));
+        });
+    }
+
+    /// Envoie le message du chat au chef, avec la mémoire du jeu (dans un thread).
+    fn send_chat(&mut self) {
+        let text = self.chat_input.trim().to_string();
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get_mut(i) else { return };
+        if text.is_empty() {
+            return;
+        }
+        // Contexte pris avant d'ajouter le message (il est envoyé à part).
+        let context = p.context();
+        let (name, old_tree) = (p.name.clone(), p.place_tree.clone());
+        p.add_chat("user", "", &text);
+        self.chat_input.clear();
+        self.agents_busy = true;
+        self.run_project = i;
+        self.agent_state = Default::default();
+        self.agent_code = Default::default();
+        let (cfg, bridge, tx) = (self.saved.ai.clone(), self.bridge.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let studio = bridge.studio_connected().is_some() || mcp::bat_path().is_some();
+            let mcp = if studio { connect_studio(&tx) } else { None };
+            // L'arbre est relu à chaque message pour que le chef voie la place telle qu'elle est.
+            let tree = match studio.then(|| ai::read_tree(&bridge, &mcp)) {
+                Some(Ok(t)) => {
+                    let _ = tx.send(Msg::Tree(i, name.clone(), Ok(t.clone())));
+                    t
+                }
+                _ => old_tree,
+            };
+            let context = format!("{context}Arbre de la place dans Studio :\n{}\n", if tree.is_empty() { "(inconnu)" } else { &tree });
+            let turn = ai::chat_turn(cfg, context, text, studio, bridge, mcp, tx.clone());
+            let _ = tx.send(Msg::Chat(i, name, turn));
+        });
+    }
+
+    fn page_project(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Projet", "La mémoire du jeu : plan, place, décisions, travail des agents, et le chat avec le chef.");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Jeu actif").color(MUTED));
+            let names: Vec<String> = self.saved.projects.iter().map(|p| p.name.clone()).collect();
+            let current = names.get(self.saved.current).cloned().unwrap_or_default();
+            ui.add_enabled_ui(!self.agents_busy, |ui| {
+                egui::ComboBox::from_id_salt("projet-actif").selected_text(current).show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(&mut self.saved.current, i, n);
+                    }
+                });
+            });
+            ui.label(RichText::new("(ajoute ou importe des jeux dans Mes jeux)").color(MUTED).small());
+        });
+        ui.add_space(8.0);
+        let busy = self.agents_busy;
+        let tree_busy = self.tree_busy;
+        let (mut send, mut refresh) = (false, false);
+        let Some(p) = self.saved.projects.get_mut(self.saved.current) else { return };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Chat
+            card(ui, |ui| {
+                ui.label(RichText::new("Chat avec le chef").strong());
+                egui::ScrollArea::vertical().id_salt("chat").max_height(320.0).stick_to_bottom(true).show(ui, |ui| {
+                    if p.chat.is_empty() {
+                        ui.label(RichText::new("Demande une chose à la fois : « ajoute un chrono en haut », « refais le sol en sable »…").color(MUTED));
+                    }
+                    for m in &p.chat {
+                        let (who, color) = match m.role.as_str() {
+                            "user" => ("Toi", BLUE),
+                            "agent" => (m.agent.as_str(), GREEN),
+                            _ => ("Chef", VIOLET),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(who).strong().color(color));
+                            ui.label(RichText::new(&m.date).color(MUTED).small());
+                        });
+                        ui.label(&m.text);
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let r = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.chat_input).desired_width(ui.available_width() - 110.0).hint_text("Ton message au chef…"));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if busy {
+                        ui.spinner();
+                        ui.label(RichText::new("Le chef travaille…").color(MUTED));
+                    } else if primary_button(ui, "Envoyer").clicked() || enter {
+                        send = true;
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            // Plan
+            card(ui, |ui| {
+                ui.label(RichText::new("Plan du jeu").strong());
+                ui.add(egui::TextEdit::multiline(&mut p.plan).desired_rows(4).desired_width(f32::INFINITY).hint_text("Genre, objectif, niveaux, boutique…"));
+            });
+            ui.add_space(12.0);
+            // Arbre de la place
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Arbre de la place").strong());
+                    if !p.place_tree_date.is_empty() {
+                        ui.label(RichText::new(format!("lu le {}", p.place_tree_date)).color(MUTED).small());
+                    }
+                    if tree_busy {
+                        ui.spinner();
+                    } else if ui.small_button("Rafraîchir depuis Studio").clicked() {
+                        refresh = true;
+                    }
+                });
+                if p.place_tree.is_empty() {
+                    ui.label(RichText::new("Pas encore lu : ouvre la place dans Studio puis rafraîchis.").color(MUTED));
+                } else {
+                    egui::ScrollArea::vertical().id_salt("arbre").max_height(220.0).show(ui, |ui| {
+                        ui.label(RichText::new(&p.place_tree).monospace().small());
+                    });
+                }
+            });
+            ui.add_space(12.0);
+            // Décisions
+            card(ui, |ui| {
+                ui.label(RichText::new("Décisions").strong());
+                let mut remove = None;
+                for (k, d) in p.decisions.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(&d.text);
+                        ui.label(RichText::new(&d.date).color(MUTED).small());
+                        if ui.small_button("Supprimer").clicked() {
+                            remove = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = remove {
+                    p.decisions.remove(k);
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_decision).desired_width(360.0).hint_text("Ex. : thème île tropicale"));
+                    if secondary_button(ui, "Ajouter").clicked() {
+                        p.add_decision(&self.new_decision);
+                        self.new_decision.clear();
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            // Travail des agents, regroupé par agent (le plus récent en haut).
+            card(ui, |ui| {
+                ui.label(RichText::new("Travail des agents").strong());
+                if p.work.is_empty() {
+                    ui.label(RichText::new("Rien encore : écris au chef ci-dessus.").color(MUTED));
+                }
+                let mut agents: Vec<&str> = p.work.iter().map(|w| w.agent.as_str()).collect();
+                agents.sort();
+                agents.dedup();
+                for agent in agents {
+                    let list: Vec<(usize, &projects::Work)> = p.work.iter().enumerate().rev().filter(|(_, w)| w.agent == agent).collect();
+                    egui::CollapsingHeader::new(format!("{agent} ({})", list.len())).id_salt(("travail", agent)).show(ui, |ui| {
+                        for (k, w) in list {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(if w.applied { "appliqué" } else { "erreur" }).color(if w.applied { GREEN } else { RED }).small());
+                                ui.label(RichText::new(&w.date).color(MUTED).small());
+                                ui.label(&w.task);
+                            });
+                            ui.label(RichText::new(&w.summary).color(MUTED).small());
+                            if !w.code.is_empty() {
+                                egui::CollapsingHeader::new("Code").id_salt(("code-travail", k)).show(ui, |ui| {
+                                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                        ui.label(RichText::new(&w.code).monospace().small());
+                                    });
+                                });
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
+            });
+        });
+        if send {
+            self.send_chat();
+        }
+        if refresh {
+            self.refresh_tree();
+        }
     }
 
     fn page_catalog(&mut self, ui: &mut egui::Ui) {
@@ -759,6 +1026,58 @@ impl App {
         }
     }
 
+    fn page_models(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Modèles 3D", "Décris un objet : l'IA le modélise avec Sculta, tu l'importes dans Studio.");
+        card(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut self.model_request).desired_rows(3).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let busy = self.model_busy;
+                if ui.add_enabled_ui(!busy, |ui| primary_button(ui, "Créer le modèle")).inner.clicked() {
+                    self.model_busy = true;
+                    let (cfg, req, tx) = (self.saved.ai.clone(), self.model_request.clone(), self.tx.clone());
+                    self.info("Agent Modèles 3D lancé…".into());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Msg::Model(modeles3d::generate(&cfg, &req)));
+                    });
+                }
+                if ui.add_enabled_ui(!busy, |ui| secondary_button(ui, "Installer Sculta")).inner.clicked() {
+                    self.model_busy = true;
+                    let tx = self.tx.clone();
+                    self.info("Installation de Sculta…".into());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Msg::Sculta(modeles3d::install()));
+                    });
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+        });
+        ui.add_space(12.0);
+        let Some(m) = &self.model else { return };
+        if self.model_tex.is_none() {
+            self.model_tex = load_png(ui.ctx(), &m.png);
+        }
+        card(ui, |ui| {
+            ui.label(RichText::new(&m.name).strong());
+            if let Some(tex) = &self.model_tex {
+                ui.add(egui::Image::new(tex).max_width(ui.available_width().min(640.0)));
+            }
+            ui.label(RichText::new("Dans Studio : Fichier > Importer 3D, puis choisis le fichier .glb.").color(MUTED));
+            ui.horizontal(|ui| {
+                if primary_button(ui, "Montrer le fichier").clicked() {
+                    // Ouvre l'explorateur avec le .glb sélectionné, prêt à glisser dans l'importeur de Studio.
+                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", m.glb.display())).spawn();
+                }
+                ui.label(RichText::new(format!("aussi en .obj : {}", m.obj.display())).color(MUTED).small());
+            });
+            egui::CollapsingHeader::new("Voir le code Sculta").show(ui, |ui| {
+                ui.label(RichText::new(&m.code).monospace().small());
+            });
+        });
+    }
+
     fn page_build(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Construire", "Crée une pièce dans la place ouverte.");
         card(ui, |ui| {
@@ -1008,7 +1327,9 @@ impl eframe::App for App {
                 gradient_rect(ui.painter(), bar, VIOLET, BLUE);
                 ui.add_space(24.0);
                 match self.page {
+                    Page::Project => self.page_project(ui),
                     Page::Agents => self.page_agents(ui),
+                    Page::Models => self.page_models(ui),
                     Page::Build => self.page_build(ui),
                     Page::Code => self.page_code(ui),
                     Page::Catalog => self.page_catalog(ui),
@@ -1025,4 +1346,12 @@ impl eframe::App for App {
             self.last_saved = json;
         }
     }
+}
+
+/// Charge l'aperçu PNG rendu par Sculta en texture egui.
+fn load_png(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("apercu-modele", color, Default::default()))
 }

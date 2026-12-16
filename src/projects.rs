@@ -20,11 +20,116 @@ pub struct Project {
     /// Stats avancées (API Analytics) : une série par métrique de roblox::METRICS.
     #[serde(skip)]
     pub analytics: Option<Result<Vec<crate::roblox::Series>, String>>,
+    // Mémoire du jeu (page Projet).
+    /// Plan du jeu, en texte libre.
+    pub plan: String,
+    /// Dernier arbre de la place lu dans Studio, et sa date.
+    pub place_tree: String,
+    pub place_tree_date: String,
+    pub decisions: Vec<Decision>,
+    pub work: Vec<Work>,
+    pub chat: Vec<ChatMsg>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Decision {
+    pub date: String,
+    pub text: String,
+}
+
+/// Travail d'un agent : sa tâche, son code et ce que Studio en a dit.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Work {
+    pub agent: String,
+    pub task: String,
+    /// Résumé renvoyé par Studio, ou l'erreur.
+    pub summary: String,
+    pub code: String,
+    pub applied: bool,
+    pub date: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct ChatMsg {
+    /// « user », « chef » ou « agent ».
+    pub role: String,
+    /// Nom de l'agent pour role = « agent ».
+    pub agent: String,
+    pub text: String,
+    pub date: String,
+}
+
+/// Limites pour que le fichier de données reste léger (il est resérialisé à chaque image).
+const MAX_CHAT: usize = 200;
+const MAX_WORK: usize = 60;
+
+/// Date et heure UTC « 2026-12-16 21:30 », sans dépendance (algorithme civil de H. Hinnant).
+pub fn now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    fmt_date(secs)
+}
+
+fn fmt_date(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let (h, m) = (secs % 86400 / 3600, secs % 3600 / 60);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y}-{mo:02}-{d:02} {h:02}:{m:02} UTC")
 }
 
 impl Project {
     pub fn new(name: &str) -> Self {
         Self { name: name.to_string(), ..Default::default() }
+    }
+
+    pub fn add_chat(&mut self, role: &str, agent: &str, text: &str) {
+        self.chat.push(ChatMsg { role: role.into(), agent: agent.into(), text: text.into(), date: now() });
+        let extra = self.chat.len().saturating_sub(MAX_CHAT);
+        self.chat.drain(..extra);
+    }
+
+    pub fn add_work(&mut self, w: Work) {
+        self.work.push(w);
+        let extra = self.work.len().saturating_sub(MAX_WORK);
+        self.work.drain(..extra);
+    }
+
+    pub fn add_decision(&mut self, text: &str) {
+        let text = text.trim();
+        if !text.is_empty() && !self.decisions.iter().any(|d| d.text == text) {
+            self.decisions.push(Decision { date: now(), text: text.into() });
+        }
+    }
+
+    /// Ce que le chef doit savoir du jeu (l'arbre de la place est ajouté à part, il peut être plus récent).
+    pub fn context(&self) -> String {
+        let mut s = format!("Jeu : {}\nPlan du jeu :\n{}\n", self.name, if self.plan.trim().is_empty() { "(pas encore de plan)" } else { self.plan.trim() });
+        if !self.decisions.is_empty() {
+            s += "Décisions prises :\n";
+            for d in &self.decisions {
+                s += &format!("- {}\n", d.text);
+            }
+        }
+        let recent = &self.chat[self.chat.len().saturating_sub(10)..];
+        if !recent.is_empty() {
+            s += "Conversation récente :\n";
+            for m in recent {
+                let who = if m.role == "agent" { m.agent.as_str() } else if m.role == "user" { "Créateur" } else { "Chef" };
+                // Les longues réponses sont coupées : le chef n'a besoin que du fil.
+                s += &format!("{who} : {}\n", m.text.chars().take(400).collect::<String>());
+            }
+        }
+        s
     }
 
     /// Avancement de 0 à 1.
@@ -114,5 +219,39 @@ mod tests {
         // Un projet sans certains champs (ancienne version) se relit aussi.
         let p: Project = serde_json::from_str(r#"{"name": "Vieux"}"#).unwrap();
         assert_eq!(p.name, "Vieux");
+        assert!(p.chat.is_empty() && p.decisions.is_empty());
+    }
+
+    #[test]
+    fn memory_roundtrip_and_context() {
+        let mut p = Project::new("Obby");
+        p.plan = "Un obby de 10 niveaux".into();
+        p.place_tree = "Workspace (Workspace)".into();
+        p.add_decision("Thème : île tropicale");
+        p.add_decision("Thème : île tropicale"); // pas de doublon
+        p.add_decision("  ");
+        p.add_work(Work { agent: "Map".into(), task: "une île".into(), summary: "île créée".into(), code: "return 1".into(), applied: true, date: now() });
+        p.add_chat("user", "", "Ajoute un chrono");
+        p.add_chat("agent", "Scripts", "chrono ajouté");
+        let s = Saved { projects: vec![p.clone()], ..Default::default() };
+        let back: Saved = serde_json::from_str(&s.to_json()).unwrap();
+        let b = &back.projects[0];
+        assert_eq!((b.plan.as_str(), b.place_tree.as_str()), ("Un obby de 10 niveaux", "Workspace (Workspace)"));
+        assert_eq!(b.decisions.len(), 1);
+        assert_eq!(b.work, p.work);
+        assert_eq!(b.chat, p.chat);
+        let c = b.context();
+        assert!(c.contains("Un obby de 10 niveaux") && c.contains("- Thème : île tropicale") && c.contains("Scripts : chrono ajouté"), "{c}");
+        for _ in 0..MAX_CHAT + 5 {
+            p.add_chat("user", "", "x");
+        }
+        assert_eq!(p.chat.len(), MAX_CHAT);
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(fmt_date(0), "1970-01-01 00:00 UTC");
+        assert_eq!(fmt_date(1_797_456_600), "2026-12-16 21:30 UTC");
+        assert_eq!(fmt_date(951_782_400), "2000-02-29 00:00 UTC");
     }
 }

@@ -9,6 +9,18 @@ Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directe
 - **Doc Roblox** : chaque agent reçoit les extraits utiles de la doc officielle pour IA (best-practices.json, index de l'API), gardée en cache dans `%LOCALAPPDATA%\RobloxIA\docs`.
 - **Réglages** : l'IA utilisée. Pollinations par défaut (gratuit, sans clé) ; Groq ou Gemini (clé gratuite) ; Ollama (local).
 
+## Page Projet (mémoire par jeu)
+
+Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPDATA%\RobloxIA\donnees.json` :
+
+- le **plan** du jeu (texte libre, modifiable) ;
+- l'**arbre de la place** lu dans Studio (bouton « Rafraîchir depuis Studio », relu aussi à chaque message) ;
+- les **décisions** (ajout/suppression à la main, ou proposées par le chef) ;
+- le **travail des agents** (tâche, résumé, code Luau, appliqué ou erreur), rangé par agent ;
+- le **chat** avec le chef.
+
+Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Map, Interface, Scripts, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
+
 ## Activer le serveur MCP de Studio (recommandé)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).
@@ -24,11 +36,21 @@ Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Se
 Si rien ne se passe : dans la place, Paramètres du jeu > Sécurité > activer « Allow HTTP Requests ».
 Chaque ordre s'annule avec Ctrl+Z dans Studio.
 
+## Modèles 3D (Sculta)
+
+Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Sculta-Pipe et [Sculta](https://github.com/wrong-nebula/sculta) le transforme en `.glb` / `.obj` avec un aperçu `.png`.
+
+- Les fichiers sont rangés dans `%APPDATA%\RobloxIA\modeles`.
+- Dans Studio : Fichier > Importer 3D, puis choisis le `.glb` (le bouton « Montrer le fichier » l'ouvre dans l'explorateur).
+- Le bouton « Installer Sculta » lance l'installeur officiel (dans `%LOCALAPPDATA%\sculta\bin`).
+- Sculta est sous licence GPL-3 : l'appli l'appelle comme programme externe, son code n'est pas copié ici.
+
 ## Comment ça marche
 
 - `src/bridge.rs` : petit serveur local sur 127.0.0.1:34872. Le plugin lit les ordres (`GET /poll`) et renvoie les résultats (`POST /result`).
 - `src/main.rs` : la fenêtre (egui) et ses pages ; `src/theme.rs` : le thème violet/noir/bleu.
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
+- `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
