@@ -144,8 +144,16 @@ const RULES: &str = "Règles : réponds UNIQUEMENT avec un bloc ```lua contenant
 
 /// Essais par agent (le premier + les corrections).
 const MAX_TRIES: usize = 3;
-/// Durée du test automatique du jeu (serveur MCP officiel seulement).
-const PLAYTEST_SECS: u64 = 6;
+
+/// Consignes d'un agent : son rôle, les règles et les extraits de doc Roblox utiles à sa tâche.
+pub fn system_prompt(agent: &Agent, request: &str, task: &str) -> String {
+    let doc = crate::docs::for_agent(&format!("{request} {task}"), agent.classes);
+    if doc.is_empty() {
+        format!("{}\n{RULES}", agent.prompt)
+    } else {
+        format!("{}\n{RULES}\n\n{doc}", agent.prompt)
+    }
+}
 
 const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande en trois tâches précises, \
     une par agent : map (décor, terrain), ui (interface joueur), scripts (logique du jeu). \
@@ -233,7 +241,7 @@ pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
         .ok_or_else(|| format!("réponse inattendue de l'IA : {}", v.to_string().chars().take(300).collect::<String>()))
 }
 
-fn msg(role: &str, content: &str) -> Value {
+pub fn msg(role: &str, content: &str) -> Value {
     json!({ "role": role, "content": content })
 }
 
@@ -401,8 +409,7 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
         let mut work = Work { agent: agent.name.into(), task: task.clone(), ..Default::default() };
         log(true, format!("{} : {task}", agent.name));
         // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
-        let doc = crate::docs::for_agent(&format!("{request} {task}"), agent.classes);
-        let system = if doc.is_empty() { format!("{}\n{RULES}", agent.prompt) } else { format!("{}\n{RULES}\n\n{doc}", agent.prompt) };
+        let system = system_prompt(agent, &request, &task);
         let mut before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
         if agent.key == "map" {
             state(slot, "Choisit des modèles…");
@@ -453,29 +460,12 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
                 match result {
                     Err(e) => format!("Studio a renvoyé cette erreur : {e}"),
                     Ok(out) => {
-                        // Boucle de test : on lance le jeu quelques secondes et on lit la console.
-                        let errors = match &mcp {
-                            Some(m) if m.can_playtest() => {
-                                state(slot, "Teste le jeu…");
-                                m.playtest(PLAYTEST_SECS).unwrap_or_else(|e| {
-                                    log(false, format!("{} : test du jeu impossible : {e}", agent.name));
-                                    vec![]
-                                })
-                            }
-                            _ => vec![],
-                        };
-                        if errors.is_empty() || attempt == MAX_TRIES {
-                            if !errors.is_empty() {
-                                log(false, format!("{} : erreurs restantes au test : {}", agent.name, errors.join(" | ")));
-                            }
-                            state(slot, "Terminé");
-                            log(true, format!("{} : {out}", agent.name));
-                            done.push(format!("{} : {out}", agent.name));
-                            let _ = tx.send(Msg::StepDone(agent.step));
-                            (work.summary, work.applied) = (out, true);
-                            break;
-                        }
-                        format!("Le code s'est exécuté, mais pendant le test du jeu la console a montré : {}", errors.join(" | "))
+                        state(slot, "Terminé");
+                        log(true, format!("{} : {out}", agent.name));
+                        done.push(format!("{} : {out}", agent.name));
+                        let _ = tx.send(Msg::StepDone(agent.step));
+                        (work.summary, work.applied) = (out, true);
+                        break;
                     }
                 }
             };
@@ -489,6 +479,13 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
         }
         work.date = crate::projects::now();
         works.push(work);
+    }
+    // L'agent Testeur joue au jeu et renvoie les bugs aux agents (serveur MCP officiel seulement).
+    if let Some(m) = mcp.as_ref().filter(|m| m.can_playtest()) {
+        if works.iter().any(|w| w.applied) {
+            let test = crate::testeur::run(&cfg, &request, &mut works, m, &tx);
+            works.push(test);
+        }
     }
     log(true, "Agents : travail terminé".into());
     let _ = tx.send(Msg::PipelineEnd);
@@ -712,7 +709,7 @@ mod tests {
     }
 
     /// Tout le trajet, sans internet : fausse IA (serveur HTTP local) + faux Studio MCP.
-    /// Le premier test du jeu montre une erreur : l'agent doit la recevoir et corriger.
+    /// Le premier test du jeu montre une erreur : le Testeur doit la renvoyer à l'agent Scripts.
     #[test]
     fn pipeline_with_fake_ai_and_fake_studio() {
         let server = tiny_http::Server::http("127.0.0.1:34992").unwrap();
@@ -735,8 +732,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         run_pipeline(cfg, "un obby".into(), Bridge::default(), Some(crate::mcp::tests::fake()), tx);
         let (steps, logs) = drain(rx);
-        assert_eq!(steps, vec![0, 2], "map et scripts réussis, interface sans tâche");
-        assert!(logs.iter().any(|l| l.contains("pendant le test du jeu") && l.contains("leaderstats")), "{logs:?}");
+        assert_eq!(steps, vec![0, 2, 3], "map et scripts réussis, interface sans tâche, puis test réussi");
+        assert!(logs.iter().any(|l| l.starts_with("Testeur") && l.contains("leaderstats")), "le 1er test voit l'erreur : {logs:?}");
+        assert!(logs.iter().any(|l| l.contains("bug corrigé")), "Scripts corrige : {logs:?}");
+        assert!(logs.iter().any(|l| l.contains("aucun bug")), "le 2e test est propre : {logs:?}");
     }
 
     /// Tout le trajet avec la vraie IA gratuite, la vraie doc Roblox et le faux Studio MCP :

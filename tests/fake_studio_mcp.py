@@ -1,6 +1,7 @@
 """Faux serveur MCP de Roblox Studio pour les tests (stdio, JSON-RPC une ligne par message).
 Mêmes noms d'outils que le serveur intégré à Studio. Le premier playtest affiche une erreur
-de script dans la console ; les suivants sont propres. Un code contenant CRASH échoue."""
+de script dans la console ; les suivants sont propres. screen_capture renvoie l'image « PNG ». Un code contenant CRASH échoue."""
+import base64
 import json
 import sys
 
@@ -22,6 +23,7 @@ TOOLS = [
     tool("start_stop_play", {"studio_id": {"type": "string"},
                              "mode": {"type": "string", "enum": ["start_play", "stop", "run_server"]}}),
     tool("get_console_output", {"studio_id": {"type": "string"}}),
+    tool("screen_capture", {"studio_id": {"type": "string"}}),
     tool("insert_asset", {"studio_id": {"type": "string"}, "asset_id": {"type": "integer"}}),
 ]
 
@@ -47,6 +49,8 @@ def call(name, a):
             if plays == 1:
                 console.append("ServerScriptService.Score_IA:12: attempt to index nil with 'leaderstats'")
         return text("ok")
+    if name == "screen_capture":
+        return {"content": [{"type": "image", "data": base64.b64encode(b"PNG").decode(), "mimeType": "image/png"}]}
     if name == "insert_asset":
         return text(f"modèle {a['asset_id']} inséré")
     if name == "get_console_output":

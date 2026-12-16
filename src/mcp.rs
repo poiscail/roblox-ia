@@ -3,7 +3,7 @@
 //! on les lit dans leur schéma (tools/list) au lieu de les deviner.
 //! Marche aussi avec l'ancien serveur open source (outils run_code, start_stop_play…).
 
-use rmcp::model::{CallToolRequestParams, Tool};
+use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use rmcp::service::RunningService;
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
@@ -65,12 +65,7 @@ impl Mcp {
 
     /// Appelle un outil et renvoie son texte ; une erreur de l'outil devient Err.
     pub fn call(&self, name: &str, args: Map<String, Value>) -> Result<String, String> {
-        let params = CallToolRequestParams::new(name.to_string()).with_arguments(args);
-        let r = self
-            .rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(120), self.client.call_tool(params)).await })
-            .map_err(|_| format!("{name} : pas de réponse de Studio"))?
-            .map_err(|e| format!("{name} : {e}"))?;
+        let r = self.call_raw(name, args)?;
         let text = r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n");
         if r.is_error == Some(true) {
             Err(text)
@@ -79,16 +74,29 @@ impl Mcp {
         }
     }
 
+    fn call_raw(&self, name: &str, args: Map<String, Value>) -> Result<CallToolResult, String> {
+        let params = CallToolRequestParams::new(name.to_string()).with_arguments(args);
+        self.rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(120), self.client.call_tool(params)).await })
+            .map_err(|_| format!("{name} : pas de réponse de Studio"))?
+            .map_err(|e| format!("{name} : {e}"))
+    }
+
     /// Construit les arguments d'après le schéma de l'outil : `wanted` donne, pour chaque valeur,
     /// les noms de paramètre possibles ; studio_id et datamodel_type sont remplis tout seuls.
     fn args_for(&self, tool: &Tool, wanted: &[(&[&str], &str)]) -> Map<String, Value> {
+        self.args_in(tool, wanted, "Edit")
+    }
+
+    /// Comme args_for, en visant `datamodel` (Edit, Server ou Client).
+    fn args_in(&self, tool: &Tool, wanted: &[(&[&str], &str)], datamodel: &str) -> Map<String, Value> {
         let props = tool.input_schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
         let mut args = Map::new();
         for (name, schema) in &props {
             let value = if name == "studio_id" {
                 self.studio_id.clone()
             } else if name == "datamodel_type" {
-                Some(pick(schema, "Edit"))
+                Some(pick(schema, datamodel))
             } else {
                 wanted.iter().find(|(aliases, _)| aliases.contains(&name.as_str())).map(|(_, v)| pick(schema, v))
             };
@@ -121,20 +129,49 @@ impl Mcp {
         self.find(&["start_stop_play"]).is_some() && self.find(&["get_console_output"]).is_some()
     }
 
-    /// Lance le jeu `secs` secondes, l'arrête, et renvoie les erreurs apparues dans la console.
-    pub fn playtest(&self, secs: u64) -> Result<Vec<String>, String> {
-        let play = self.find(&["start_stop_play"]).ok_or("pas d'outil de test")?.clone();
+    /// Lance le jeu, exécute `play` côté serveur pendant la partie (le personnage joue),
+    /// attend `secs` secondes, capture l'écran puis arrête. Renvoie les erreurs de la console.
+    pub fn playtest(&self, secs: u64, play: &str) -> Result<Playtest, String> {
+        let start = self.find(&["start_stop_play"]).ok_or("pas d'outil de test")?.clone();
         let console = self.find(&["get_console_output"]).ok_or("pas d'outil console")?.clone();
-        let mode = |v: &str| self.args_for(&play, &[(&["mode", "action", "state", "play_mode"], v)]);
+        let mode = |v: &str| self.args_for(&start, &[(&["mode", "action", "state", "play_mode"], v)]);
         let read = || self.call(&console.name, self.args_for(&console, &[]));
         let before = read().unwrap_or_default();
-        self.call(&play.name, mode("start_play"))?;
+        self.call(&start.name, mode("start_play"))?;
         std::thread::sleep(Duration::from_secs(secs));
+        let mut report = Playtest::default();
+        if !play.is_empty() {
+            if let Some(tool) = self.find(&["execute_luau", "run_code"]).cloned() {
+                let args = self.args_in(&tool, &[(&["code", "luau", "source", "script", "command"], play)], "Server");
+                report.play = self.call(&tool.name, args).unwrap_or_else(|e| format!("PROBLEME: le test côté serveur a échoué : {e}"));
+            }
+        }
+        report.capture = self.capture();
         let after = read();
-        let _ = self.call(&play.name, mode("stop"));
+        let _ = self.call(&start.name, mode("stop"));
         let after = after?;
-        Ok(console_errors(after.strip_prefix(before.as_str()).unwrap_or(&after)))
+        report.errors = console_errors(after.strip_prefix(before.as_str()).unwrap_or(&after));
+        Ok(report)
     }
+
+    /// Capture de la vue de Studio (outil screen_capture), en octets d'image.
+    pub fn capture(&self) -> Option<Vec<u8>> {
+        use base64::Engine;
+        let tool = self.find(&["screen_capture"])?;
+        let r = self.call_raw(&tool.name.clone(), self.args_for(tool, &[])).ok()?;
+        let img = r.content.iter().find_map(|c| c.as_image())?;
+        base64::engine::general_purpose::STANDARD.decode(&img.data).ok()
+    }
+}
+
+/// Ce qu'un test du jeu a vu.
+#[derive(Default, Debug)]
+pub struct Playtest {
+    /// Lignes d'erreur de la console.
+    pub errors: Vec<String>,
+    /// Ce que le script de jeu a renvoyé (lignes PROBLEME: / INFO:).
+    pub play: String,
+    pub capture: Option<Vec<u8>>,
 }
 
 /// Valeur d'un paramètre : si le schéma impose une liste (enum), prend l'entrée qui ressemble à `v`.
@@ -201,8 +238,10 @@ pub mod tests {
         assert_eq!(m.studio_id, Some(json!("studio-1")));
         assert_eq!(m.run_luau("return 'ok'").unwrap(), "exécuté en Edit sur studio-1 : return 'ok'");
         assert!(m.can_playtest());
-        let errs = m.playtest(0).unwrap();
-        assert_eq!(errs.len(), 1, "{errs:?}");
+        let t = m.playtest(0, "return 'INFO: joué'").unwrap();
+        assert_eq!(t.errors.len(), 1, "{t:?}");
+        assert!(t.play.contains("Server"), "{}", t.play);
+        assert_eq!(t.capture.as_deref(), Some(&b"PNG"[..]));
         assert!(m.run_luau("CRASH").is_err());
         assert_eq!(m.insert_asset(42).unwrap().unwrap(), "modèle 42 inséré");
     }

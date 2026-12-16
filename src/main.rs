@@ -8,6 +8,7 @@ mod mcp;
 mod modeles3d;
 mod projects;
 mod roblox;
+mod testeur;
 mod theme;
 
 use bridge::Bridge;
@@ -540,7 +541,7 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Si Studio renvoie une erreur, l'agent corrige son code une fois. Tout s'annule avec Ctrl+Z dans Studio.").color(MUTED).small());
+        ui.label(RichText::new("Si Studio renvoie une erreur, l'agent corrige son code. Puis le Testeur joue au jeu et renvoie les bugs aux agents (3 corrections au plus). Tout s'annule avec Ctrl+Z dans Studio.").color(MUTED).small());
     }
 
     /// Lit l'arbre de la place ouverte dans Studio pour le jeu actif.
