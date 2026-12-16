@@ -21,6 +21,13 @@ Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPD
 
 Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Map, Interface, Scripts, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
 
+## Publier et suivre
+
+- **Page Publier** (jeu actif) : liste « prêt à publier ». Plan, étapes et test viennent de la mémoire du jeu ; « Vérifier dans Studio » compte les erreurs de la console, les points d'apparition et les interfaces mal adaptées au mobile (tailles en pixels, boutons de moins de 40 px).
+- **Icône IA** : image gratuite de Pollinations (sans clé, petit logo dans un coin) d'après le nom et le plan, en PNG 512×512 dans `%APPDATA%\RobloxIA\icones`, à envoyer sur le Creator Hub.
+- **Description IA** : écrite par l'IA (français + anglais), modifiable, bouton Copier.
+- **Mes jeux** : l'appli note les stats publiques chaque jour ; courbe des visites par jour, alertes (visites en chute, favoris en baisse, plus personne en ligne, joueurs par jour en chute avec Analytics) et tableau pour comparer ses jeux.
+
 ## Activer le serveur MCP de Studio (recommandé)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).
@@ -54,6 +61,7 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
+- `src/publier.rs` : page Publier, icône et description IA, historique des stats et alertes.
 - `src/projects.rs` : jeux suivis et réglages, sauvés dans `%APPDATA%\RobloxIA\donnees.json`.
 - `plugin/RobloxIA.server.lua` : le plugin Studio, intégré dans l'exe.
 
