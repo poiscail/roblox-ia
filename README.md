@@ -5,6 +5,7 @@ Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directe
 - **Agents IA** : tu décris ton jeu, un chef de projet découpe le travail, puis trois agents (Map, Interface, Scripts) écrivent chacun leur code Luau et l'envoient dans Studio. Si Studio renvoie une erreur, l'agent corrige une fois.
 - **Catalogue** : recherche dans le Creator Store (modèles, meshes, images, plugins) et insertion en un clic dans Studio.
 - **Mes jeux** : avancement de chaque jeu (Map, Interface, Scripts, Tests, Publication, coché automatiquement par les agents) et stats Roblox une fois publié (visites, joueurs en ligne, favoris, j'aime).
+- **Bibliothèque** : sélectionne des objets dans Studio (script, interface, modèle) et garde-les ; un clic les remet dans un autre jeu, au même endroit (Workspace, StarterGui…). Fichiers `.rbxm` dans `%APPDATA%\RobloxIA\bibliotheque`, glissables aussi à la main dans Studio.
 - **Studio** : passe par le serveur MCP officiel de Studio s'il est activé (avec test automatique du jeu : l'agent lit les erreurs de la console et corrige), sinon par le plugin maison.
 - **Doc Roblox** : chaque agent reçoit les extraits utiles de la doc officielle pour IA (best-practices.json, index de l'API), gardée en cache dans `%LOCALAPPDATA%\RobloxIA\docs`.
 - **Réglages** : l'IA utilisée. Pollinations par défaut (gratuit, sans clé) ; Groq ou Gemini (clé gratuite) ; Ollama (local).
@@ -51,6 +52,7 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - `src/main.rs` : la fenêtre (egui) et ses pages ; `src/theme.rs` : le thème violet/noir/bleu.
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
+- `src/bibliotheque.rs` : bibliothèque perso (SerializationService de Studio, format .rbxm).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.

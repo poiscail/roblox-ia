@@ -146,6 +146,9 @@ pub struct Saved {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub current: usize,
+    /// Bibliothèque perso : morceaux gardés d'un jeu à l'autre (voir bibliotheque.rs).
+    #[serde(default)]
+    pub library: Vec<crate::bibliotheque::Piece>,
     /// Pour importer ses jeux publiés.
     #[serde(default)]
     pub roblox_user_id: String,

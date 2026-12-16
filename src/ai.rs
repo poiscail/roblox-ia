@@ -585,10 +585,15 @@ return table.concat(lines, "\n")"#;
 
 /// Lit l'arbre de la place ouverte (MCP officiel, sinon plugin s'il est connecté).
 pub fn read_tree(bridge: &Bridge, mcp: &Option<Mcp>) -> Result<String, String> {
+    run_in_studio(bridge, mcp, TREE_LUAU)
+}
+
+/// Lance du Luau dans Studio (MCP officiel, sinon plugin s'il est connecté) et renvoie sa valeur.
+pub fn run_in_studio(bridge: &Bridge, mcp: &Option<Mcp>, code: &str) -> Result<String, String> {
     match mcp {
-        Some(m) => m.run_luau(TREE_LUAU),
+        Some(m) => m.run_luau(code),
         None if bridge.studio_connected().is_none() => Err("Studio n'est pas connecté".into()),
-        None => match bridge.send_and_wait("run_code", json!({ "code": TREE_LUAU }), 30) {
+        None => match bridge.send_and_wait("run_code", json!({ "code": code }), 60) {
             Some(r) if r.ok => Ok(r.message),
             Some(r) => Err(r.message),
             None => Err("Studio n'a pas répondu".into()),
