@@ -32,7 +32,7 @@ impl Mcp {
 
     pub fn connect(program: &str, args: &[String]) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
-        // 30 s max : si Studio est fermé ou bloqué, on repasse au plugin au lieu d'attendre à vie.
+        // 30 s max : si Studio est fermé ou bloqué, on le dit au lieu d'attendre à vie.
         let (client, tools) = rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(30), async {
             let cmd = tokio::process::Command::new(program).configure(|c| {
@@ -105,16 +105,18 @@ impl Mcp {
         self.call(&tool.name.clone(), args)
     }
 
-    /// Insère un objet du Creator Store (outil insert_asset du serveur intégré), s'il existe.
-    pub fn insert_asset(&self, id: u64) -> Option<Result<String, String>> {
-        let tool = self.find(&["insert_asset"])?;
+    /// Insère un objet du Creator Store : outil insert_asset du serveur intégré, sinon en Luau.
+    pub fn insert_asset(&self, id: u64) -> Result<String, String> {
+        let Some(tool) = self.find(&["insert_asset"]) else {
+            return self.run_luau(&INSERT_LUAU.replace("__ID__", &id.to_string()));
+        };
         let mut args = self.args_for(tool, &[]);
         let props = tool.input_schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
         if let Some((name, schema)) = props.iter().find(|(n, _)| ["asset_id", "assetId", "id"].contains(&n.as_str())) {
             let as_text = schema.get("type").and_then(Value::as_str) == Some("string");
             args.insert(name.clone(), if as_text { json!(id.to_string()) } else { json!(id) });
         }
-        Some(self.call(&tool.name.clone(), args))
+        self.call(&tool.name.clone(), args)
     }
 
     pub fn can_playtest(&self) -> bool {
@@ -136,6 +138,44 @@ impl Mcp {
         Ok(console_errors(after.strip_prefix(before.as_str()).unwrap_or(&after)))
     }
 }
+
+/// Insère un objet devant la caméra et le sélectionne (si Studio n'a pas l'outil insert_asset).
+const INSERT_LUAU: &str = r#"local objects = game:GetObjects("rbxassetid://__ID__")
+local camera = workspace.CurrentCamera
+local spot = if camera then camera.CFrame.Position + camera.CFrame.LookVector * 30 else Vector3.new(0, 5, 0)
+local names = {}
+for _, obj in objects do
+	obj.Parent = workspace
+	if obj:IsA("PVInstance") then
+		obj:PivotTo(CFrame.new(spot))
+	end
+	table.insert(names, obj.Name)
+end
+game:GetService("Selection"):Set(objects)
+return "inséré : " .. table.concat(names, ", ")"#;
+
+/// Où en est la place ouverte : nom, IDs, nombre de pièces, scripts et interfaces (JSON).
+pub const PLACE_LUAU: &str = r#"local function count(root, class)
+	local n = 0
+	for _, d in root:GetDescendants() do
+		if d:IsA(class) then
+			n += 1
+		end
+	end
+	return n
+end
+local scripts = 0
+for _, name in { "Workspace", "ServerScriptService", "StarterGui", "StarterPlayer", "ReplicatedStorage", "ServerStorage" } do
+	scripts += count(game:GetService(name), "LuaSourceContainer")
+end
+return game:GetService("HttpService"):JSONEncode({
+	place = game.Name,
+	placeId = game.PlaceId,
+	gameId = game.GameId,
+	parts = count(workspace, "BasePart"),
+	scripts = scripts,
+	guis = count(game:GetService("StarterGui"), "ScreenGui"),
+})"#;
 
 /// Valeur d'un paramètre : si le schéma impose une liste (enum), prend l'entrée qui ressemble à `v`.
 fn pick(schema: &Value, v: &str) -> Value {
@@ -191,6 +231,9 @@ pub mod tests {
         assert_eq!(pick(&json!({"enum": ["start_play", "stop", "run_server"]}), "stop"), json!("stop"));
         assert_eq!(pick(&json!({"type": "string"}), "Edit"), json!("Edit"));
         assert_eq!(find_id(&json!({"studios": [{"name": "A", "studio_id": "abc"}]})), Some(json!("abc")));
+        for code in [INSERT_LUAU, PLACE_LUAU] {
+            assert_eq!(crate::ai::check_syntax(code), Ok(()));
+        }
         let errs = console_errors("Bonjour\nWorkspace.Coin.Script:3: attempt to index nil with 'Parent'\nok");
         assert_eq!(errs.len(), 1);
     }
@@ -204,6 +247,6 @@ pub mod tests {
         let errs = m.playtest(0).unwrap();
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(m.run_luau("CRASH").is_err());
-        assert_eq!(m.insert_asset(42).unwrap().unwrap(), "modèle 42 inséré");
+        assert_eq!(m.insert_asset(42).unwrap(), "modèle 42 inséré");
     }
 }
