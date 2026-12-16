@@ -7,6 +7,7 @@ mod gameplan;
 mod mcp;
 mod modeles3d;
 mod projects;
+mod publier;
 mod roblox;
 mod theme;
 
@@ -69,6 +70,8 @@ pub enum Msg {
     Place(Result<serde_json::Value, String>),
     /// Fiche de jeu écrite par le chef (plan pas encore validé).
     PlanSheet(usize, String, Result<String, String>),
+    /// Page Publier (vérification, icône, description).
+    Publish(publier::Event),
 }
 
 /// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
@@ -84,6 +87,7 @@ enum Page {
     Code,
     Catalog,
     Games,
+    Publish,
     Settings,
     Log,
 }
@@ -132,6 +136,8 @@ struct App {
     chat_input: String,
     new_decision: String,
     tree_busy: bool,
+    // Publier
+    publish: publier::State,
 }
 
 impl App {
@@ -181,6 +187,7 @@ impl App {
             chat_input: String::new(),
             new_decision: String::new(),
             tree_busy: false,
+            publish: Default::default(),
         };
         app.refresh_all_stats();
         app
@@ -226,8 +233,12 @@ impl App {
                 self.catalog = Some(r);
                 self.catalog_busy = false;
             }
+            Msg::Publish(e) => self.handle_publish(e),
             Msg::Stats(i, id, r) => {
                 if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.roblox_id.trim() == id) {
+                    if let Ok(s) = &r {
+                        publier::record(&mut p.history, s, &projects::now()[..10]);
+                    }
                     p.stats = Some(r);
                 }
             }
@@ -424,6 +435,7 @@ impl App {
             (Page::Models, "◆", "Modèles 3D"),
             (Page::Catalog, "🛒", "Catalogue"),
             (Page::Games, "📊", "Mes jeux"),
+            (Page::Publish, "🚀", "Publier"),
             (Page::Build, "⬛", "Construire"),
             (Page::Code, "⌨", "Code Luau"),
             (Page::Settings, "⚙", "Réglages"),
@@ -962,6 +974,7 @@ impl App {
         let mut deep = None;
         let has_key = !self.saved.analytics_key.trim().is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            publier::compare_view(ui, &self.saved.projects);
             for (i, p) in self.saved.projects.iter_mut().enumerate() {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -999,6 +1012,8 @@ impl App {
                         }
                         Some(Ok(s)) => {
                             stats_row(ui, s);
+                            let dau = p.analytics.as_ref().and_then(|a| a.as_ref().ok()).and_then(|a| a.first());
+                            publier::history_view(ui, i, &p.history, dau);
                             ui.horizontal(|ui| {
                                 if has_key {
                                     if ui.small_button("Stats avancées (30 jours)").clicked() {
@@ -1443,6 +1458,7 @@ impl eframe::App for App {
                     Page::Code => self.page_code(ui),
                     Page::Catalog => self.page_catalog(ui),
                     Page::Games => self.page_games(ui),
+                    Page::Publish => self.page_publish(ui),
                     Page::Settings => self.page_settings(ui),
                     Page::Log => self.page_log(ui),
                 }

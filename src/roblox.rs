@@ -33,6 +33,7 @@ pub struct GameStats {
     pub created: String,
     pub updated: String,
     pub icon: Option<String>,
+    pub description: String,
 }
 
 impl GameStats {
@@ -151,6 +152,7 @@ pub fn parse_stats(games: &Value, votes: &Value) -> Option<GameStats> {
         created: date("created"),
         updated: date("updated"),
         icon: None,
+        description: g["description"].as_str().unwrap_or("").to_string(),
     })
 }
 

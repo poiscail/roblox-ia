@@ -33,6 +33,13 @@ pub struct Project {
     pub decisions: Vec<Decision>,
     pub work: Vec<Work>,
     pub chat: Vec<ChatMsg>,
+    // Publier et suivre (publier.rs).
+    /// Stats publiques notées chaque jour, pour les courbes et les alertes.
+    pub history: Vec<crate::publier::Snapshot>,
+    /// Icône créée par l'IA (PNG 512×512).
+    pub icon_path: String,
+    /// Description à coller sur la page du jeu.
+    pub description: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]

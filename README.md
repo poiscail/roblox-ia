@@ -23,6 +23,13 @@ Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l
 
 **Nouveau jeu depuis une phrase** : en haut de la page Projet, tape « un obby dans l'espace » puis « Créer le jeu ». Le chef écrit la fiche de jeu ; tu la modifies si besoin, puis « Valider et tout construire » : les agents construisent tout le plan dans Studio et le jeu est testé.
 
+## Publier et suivre
+
+- **Page Publier** (jeu actif) : liste « prêt à publier ». Plan, étapes et test viennent de la mémoire du jeu ; « Vérifier dans Studio » compte les erreurs de la console, les points d'apparition et les interfaces mal adaptées au mobile (tailles en pixels, boutons de moins de 40 px).
+- **Icône IA** : image gratuite de Pollinations (sans clé, petit logo dans un coin) d'après le nom et le plan, en PNG 512×512 dans `%APPDATA%\RobloxIA\icones`, à envoyer sur le Creator Hub.
+- **Description IA** : écrite par l'IA (français + anglais), modifiable, bouton Copier.
+- **Mes jeux** : l'appli note les stats publiques chaque jour ; courbe des visites par jour, alertes (visites en chute, favoris en baisse, plus personne en ligne, joueurs par jour en chute avec Analytics) et tableau pour comparer ses jeux.
+
 ## Activer le serveur MCP de Studio (obligatoire)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).
@@ -53,6 +60,7 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
+- `src/publier.rs` : page Publier, icône et description IA, historique des stats et alertes.
 - `src/projects.rs` : jeux suivis et réglages, sauvés dans `%APPDATA%\RobloxIA\donnees.json`.
 
 Tests : `cargo test` (et `cargo test -- --ignored` pour tester en vrai l'IA et les API Roblox)
