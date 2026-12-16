@@ -21,6 +21,8 @@ Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPD
 
 Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Map, Interface, Scripts, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
 
+**Nouveau jeu depuis une phrase** : en haut de la page Projet, tape « un obby dans l'espace » puis « Créer le jeu ». Le chef écrit la fiche de jeu ; tu la modifies si besoin, puis « Valider et tout construire » : les agents construisent tout le plan dans Studio et le jeu est testé.
+
 ## Activer le serveur MCP de Studio (obligatoire)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).
