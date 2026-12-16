@@ -5,7 +5,6 @@
 //! Groq, Gemini, OpenRouter (clé gratuite), Cerebras (essai), Ollama (local).
 //! Si l'IA choisie échoue, on bascule sur les autres qui ont une clé, puis Pollinations.
 
-use crate::bridge::Bridge;
 use crate::mcp::Mcp;
 use crate::projects::Work;
 use crate::Msg;
@@ -134,7 +133,7 @@ pub const AGENTS: [Agent; 3] = [
 ];
 
 const RULES: &str = "Règles : réponds UNIQUEMENT avec un bloc ```lua contenant du Luau. \
-    Ce code est exécuté UNE fois dans Roblox Studio, en mode édition, depuis un plugin (loadstring). \
+    Ce code est exécuté UNE fois dans Roblox Studio, en mode édition, par le serveur MCP de Studio. \
     Il doit créer directement les objets (Instance.new, game:GetService). \
     Pas de wait ni de boucle infinie au niveau supérieur (c'est permis dans le Source des scripts créés). \
     Écris le Source des scripts entre [==[ et ]==] pour ne jamais casser les chaînes. \
@@ -258,7 +257,7 @@ const PICKER: &str = "Tu choisis des objets tout faits dans le Creator Store de 
 
 /// Agent Map : l'IA choisit des mots-clés, on cherche dans le Creator Store (même recherche que
 /// la page Catalogue) et on insère le premier modèle gratuit sans script. Renvoie la note pour l'agent.
-fn insert_store_models(cfg: &AiConfig, task: &str, bridge: &Bridge, mcp: &Option<Mcp>, tx: &Sender<Msg>) -> String {
+fn insert_store_models(cfg: &AiConfig, task: &str, mcp: &Mcp, tx: &Sender<Msg>) -> String {
     let answer = match chat(cfg, &[msg("system", PICKER), msg("user", task)]) {
         Ok(a) => a,
         Err(e) => {
@@ -277,16 +276,7 @@ fn insert_store_models(cfg: &AiConfig, task: &str, bridge: &Bridge, mcp: &Option
             let _ = tx.send(Msg::Log(false, format!("Map : aucun modèle gratuit et sans script pour « {kw} »")));
             continue;
         };
-        let result = match mcp.as_ref().and_then(|m| m.insert_asset(asset.id)) {
-            Some(r) => r,
-            // Plugin en secours, seulement s'il est connecté (sinon 30 s d'attente pour rien).
-            None if bridge.studio_connected().is_none() => Err("ni outil insert_asset ni plugin connecté".into()),
-            None => match bridge.send_and_wait("insert_asset", json!({ "id": asset.id }), 30) {
-                Some(r) if r.ok => Ok(r.message),
-                Some(r) => Err(r.message),
-                None => Err("Studio n'a pas répondu".into()),
-            },
-        };
+        let result = mcp.insert_asset(asset.id);
         match result {
             Ok(out) => {
                 let _ = tx.send(Msg::Log(true, format!("Map : modèle « {} » ({}) inséré depuis le Creator Store", asset.name, asset.id)));
@@ -353,10 +343,10 @@ pub fn parse_plan(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Tout le travail des agents, dans un thread à part (l'interface reste fluide).
-/// `mcp` : le serveur MCP officiel de Studio s'il est connecté, sinon le plugin maison (`bridge`).
-pub fn run_pipeline(cfg: AiConfig, request: String, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) {
+/// `mcp` : le serveur MCP officiel de Studio, déjà connecté.
+pub fn run_pipeline(cfg: AiConfig, request: String, mcp: &Mcp, tx: Sender<Msg>) {
     if let Some(tasks) = make_plan(&cfg, &request, &tx) {
-        build(cfg, request, tasks, bridge, mcp, tx);
+        build(cfg, request, tasks, mcp, tx);
     }
 }
 
@@ -381,7 +371,7 @@ pub fn make_plan(cfg: &AiConfig, request: &str, tx: &Sender<Msg>) -> Option<Vec<
 
 /// Les agents construisent, chacun sa tâche du plan (éventuellement modifié par l'utilisateur).
 /// Renvoie le travail de chaque agent qui avait une tâche (pour la mémoire du jeu).
-pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) -> Vec<Work> {
+pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: Sender<Msg>) -> Vec<Work> {
     let log = |ok: bool, s: String| {
         let _ = tx.send(Msg::Log(ok, s));
     };
@@ -406,7 +396,7 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
         let mut before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
         if agent.key == "map" {
             state(slot, "Choisit des modèles…");
-            before += &insert_store_models(&cfg, &task, &bridge, &mcp, &tx);
+            before += &insert_store_models(&cfg, &task, mcp, &tx);
         }
         let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))];
 
@@ -437,32 +427,18 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, bridge: Bridge,
                 format!("L'analyse selene (standard Roblox) a trouvé ces erreurs : {}", lint_errors.join(" ; "))
             } else {
                 state(slot, "Envoie à Studio…");
-                let result = match &mcp {
-                    Some(m) => m.run_luau(&code),
-                    None => match bridge.send_and_wait("run_code", json!({ "code": code }), 60) {
-                        Some(r) if r.ok => Ok(r.message),
-                        Some(r) => Err(r.message),
-                        None => {
-                            state(slot, "Studio absent");
-                            log(false, format!("{} : Studio n'a pas répondu (plugin installé et place ouverte ?)", agent.name));
-                            work.summary = "Studio n'a pas répondu".into();
-                            break;
-                        }
-                    },
-                };
-                match result {
+                match mcp.run_luau(&code) {
                     Err(e) => format!("Studio a renvoyé cette erreur : {e}"),
                     Ok(out) => {
                         // Boucle de test : on lance le jeu quelques secondes et on lit la console.
-                        let errors = match &mcp {
-                            Some(m) if m.can_playtest() => {
-                                state(slot, "Teste le jeu…");
-                                m.playtest(PLAYTEST_SECS).unwrap_or_else(|e| {
-                                    log(false, format!("{} : test du jeu impossible : {e}", agent.name));
-                                    vec![]
-                                })
-                            }
-                            _ => vec![],
+                        let errors = if mcp.can_playtest() {
+                            state(slot, "Teste le jeu…");
+                            mcp.playtest(PLAYTEST_SECS).unwrap_or_else(|e| {
+                                log(false, format!("{} : test du jeu impossible : {e}", agent.name));
+                                vec![]
+                            })
+                        } else {
+                            vec![]
                         };
                         if errors.is_empty() || attempt == MAX_TRIES {
                             if !errors.is_empty() {
@@ -532,8 +508,8 @@ pub struct Turn {
 }
 
 /// Un message du créateur : le chef répond ou fait travailler les agents (dans un thread à part).
-/// `studio` : faux si Studio n'est pas joignable (le chef répond, rien n'est construit).
-pub fn chat_turn(cfg: AiConfig, context: String, message: String, studio: bool, bridge: Bridge, mcp: Option<Mcp>, tx: Sender<Msg>) -> Turn {
+/// `mcp` : None si Studio n'est pas joignable (le chef répond, rien n'est construit).
+pub fn chat_turn(cfg: AiConfig, context: String, message: String, mcp: Option<&Mcp>, tx: Sender<Msg>) -> Turn {
     let _ = tx.send(Msg::Agent(0, "Réfléchit…".into()));
     let chef = match chat(&cfg, &[msg("system", CHEF_CHAT), msg("user", &format!("{context}\nNouveau message du créateur : {message}"))]) {
         Ok(t) => parse_chef(&t),
@@ -546,8 +522,8 @@ pub fn chat_turn(cfg: AiConfig, context: String, message: String, studio: bool, 
     let mut reply = chef.reply;
     let mut works = vec![];
     if chef.tasks.iter().any(|t| !t.is_empty()) {
-        if studio {
-            works = build(cfg.clone(), format!("{context}\nDemande actuelle : {message}"), chef.tasks, bridge, mcp, tx);
+        if let Some(mcp) = mcp {
+            works = build(cfg.clone(), format!("{context}\nDemande actuelle : {message}"), chef.tasks, mcp, tx);
         } else {
             reply += "\n(Studio n'est pas connecté : rien n'a été construit. Ouvre une place puis renvoie ta demande.)";
         }
@@ -583,18 +559,6 @@ for _, s in { "Workspace", "Lighting", "ReplicatedStorage", "ServerScriptService
 end
 return table.concat(lines, "\n")"#;
 
-/// Lit l'arbre de la place ouverte (MCP officiel, sinon plugin s'il est connecté).
-pub fn read_tree(bridge: &Bridge, mcp: &Option<Mcp>) -> Result<String, String> {
-    match mcp {
-        Some(m) => m.run_luau(TREE_LUAU),
-        None if bridge.studio_connected().is_none() => Err("Studio n'est pas connecté".into()),
-        None => match bridge.send_and_wait("run_code", json!({ "code": TREE_LUAU }), 30) {
-            Some(r) if r.ok => Ok(r.message),
-            Some(r) => Err(r.message),
-            None => Err("Studio n'a pas répondu".into()),
-        },
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -688,7 +652,7 @@ mod tests {
         });
         let cfg = AiConfig { url: "http://127.0.0.1:34996/v1/chat/completions".into(), model: "faux".into(), ..AiConfig::default() };
         let (tx, _rx) = std::sync::mpsc::channel();
-        let t = chat_turn(cfg, "Jeu : test".into(), "ajoute un chrono".into(), false, Bridge::default(), None, tx);
+        let t = chat_turn(cfg, "Jeu : test".into(), "ajoute un chrono".into(), None, tx);
         assert!(t.reply.starts_with("Je fais le chrono") && t.reply.contains("pas connecté"), "{}", t.reply);
         assert_eq!(t.decision, "Chrono en haut");
         assert!(t.works.is_empty());
@@ -733,7 +697,7 @@ mod tests {
         });
         let cfg = AiConfig { url: "http://127.0.0.1:34992/v1/chat/completions".into(), model: "faux".into(), ..AiConfig::default() };
         let (tx, rx) = std::sync::mpsc::channel();
-        run_pipeline(cfg, "un obby".into(), Bridge::default(), Some(crate::mcp::tests::fake()), tx);
+        run_pipeline(cfg, "un obby".into(), &crate::mcp::tests::fake(), tx);
         let (steps, logs) = drain(rx);
         assert_eq!(steps, vec![0, 2], "map et scripts réussis, interface sans tâche");
         assert!(logs.iter().any(|l| l.contains("pendant le test du jeu") && l.contains("leaderstats")), "{logs:?}");
@@ -746,7 +710,7 @@ mod tests {
     fn live_pipeline() {
         let (tx, rx) = std::sync::mpsc::channel();
         let req = "Une plateforme avec 5 pièces à ramasser et un compteur de score".to_string();
-        run_pipeline(AiConfig::default(), req, Bridge::default(), Some(crate::mcp::tests::fake()), tx);
+        run_pipeline(AiConfig::default(), req, &crate::mcp::tests::fake(), tx);
         let (steps, logs) = drain(rx);
         let syntax = logs.iter().filter(|l| l.contains("syntaxe")).count();
         println!("étapes réussies : {steps:?}, erreurs de syntaxe corrigées : {syntax}");
@@ -759,7 +723,7 @@ mod tests {
     #[ignore]
     fn live_store() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let note = insert_store_models(&AiConfig::default(), "Une île tropicale avec des palmiers et des rochers", &Bridge::default(), &Some(crate::mcp::tests::fake()), &tx);
+        let note = insert_store_models(&AiConfig::default(), "Une île tropicale avec des palmiers et des rochers", &crate::mcp::tests::fake(), &tx);
         drain(rx);
         println!("{note}");
         assert!(note.contains("inséré"), "{note}");

@@ -5,7 +5,7 @@ Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directe
 - **Agents IA** : tu décris ton jeu, un chef de projet découpe le travail, puis trois agents (Map, Interface, Scripts) écrivent chacun leur code Luau et l'envoient dans Studio. Si Studio renvoie une erreur, l'agent corrige une fois.
 - **Catalogue** : recherche dans le Creator Store (modèles, meshes, images, plugins) et insertion en un clic dans Studio.
 - **Mes jeux** : avancement de chaque jeu (Map, Interface, Scripts, Tests, Publication, coché automatiquement par les agents) et stats Roblox une fois publié (visites, joueurs en ligne, favoris, j'aime).
-- **Studio** : passe par le serveur MCP officiel de Studio s'il est activé (avec test automatique du jeu : l'agent lit les erreurs de la console et corrige), sinon par le plugin maison.
+- **Studio** : tout passe par le serveur MCP officiel de Studio (agents, catalogue, pages Construire et Code, voyant de connexion), avec test automatique du jeu : l'agent lit les erreurs de la console et corrige. Plus besoin de plugin.
 - **Doc Roblox** : chaque agent reçoit les extraits utiles de la doc officielle pour IA (best-practices.json, index de l'API), gardée en cache dans `%LOCALAPPDATA%\RobloxIA\docs`.
 - **Réglages** : l'IA utilisée. Pollinations par défaut (gratuit, sans clé) ; Groq ou Gemini (clé gratuite) ; Ollama (local).
 
@@ -21,7 +21,7 @@ Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPD
 
 Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Map, Interface, Scripts, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
 
-## Activer le serveur MCP de Studio (recommandé)
+## Activer le serveur MCP de Studio (obligatoire)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).
 
@@ -29,12 +29,10 @@ Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Se
 
 1. Installer Rust : https://rustup.rs
 2. Dans ce dossier : `cargo run --release`
-3. Dans l'appli, cliquer **Installer le plugin Studio** (copie le plugin dans `%LOCALAPPDATA%\Roblox\Plugins`).
-4. Ouvrir (ou redémarrer) Roblox Studio avec une place. Accepter la demande d'accès à `127.0.0.1` la première fois.
-5. Le bandeau passe au vert « Studio connecté ». Cliquer **Créer la pièce dans Studio**.
+3. Activer le serveur MCP de Studio (voir plus haut) et ouvrir une place.
+4. En moins de 10 s, la carte en bas du menu passe au vert « Studio connecté ». Cliquer **Créer la pièce dans Studio**.
 
-Si rien ne se passe : dans la place, Paramètres du jeu > Sécurité > activer « Allow HTTP Requests ».
-Chaque ordre s'annule avec Ctrl+Z dans Studio.
+L'ancien plugin maison (`RobloxIA.lua` dans `%LOCALAPPDATA%\Roblox\Plugins`) est supprimé tout seul au démarrage.
 
 ## Modèles 3D (Sculta)
 
@@ -47,7 +45,6 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 
 ## Comment ça marche
 
-- `src/bridge.rs` : petit serveur local sur 127.0.0.1:34872. Le plugin lit les ordres (`GET /poll`) et renvoie les résultats (`POST /result`).
 - `src/main.rs` : la fenêtre (egui) et ses pages ; `src/theme.rs` : le thème violet/noir/bleu.
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
@@ -55,7 +52,6 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
 - `src/projects.rs` : jeux suivis et réglages, sauvés dans `%APPDATA%\RobloxIA\donnees.json`.
-- `plugin/RobloxIA.server.lua` : le plugin Studio, intégré dans l'exe.
 
 Tests : `cargo test` (et `cargo test -- --ignored` pour tester en vrai l'IA et les API Roblox)
 

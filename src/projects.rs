@@ -152,9 +152,6 @@ pub struct Saved {
     /// Clé API Open Cloud (permission universe.analytics:read).
     #[serde(default)]
     pub analytics_key: String,
-    /// Jeton secret partagé avec le plugin Studio (voir bridge.rs).
-    #[serde(default)]
-    pub bridge_token: String,
 }
 
 fn path() -> Option<std::path::PathBuf> {
@@ -175,9 +172,6 @@ impl Saved {
             }
             None => Saved::default(),
         };
-        if s.bridge_token.is_empty() {
-            s.bridge_token = crate::bridge::new_token();
-        }
         if s.projects.is_empty() {
             s.projects.push(Project::new("Mon premier jeu"));
         }

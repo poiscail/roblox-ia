@@ -2,7 +2,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
-mod bridge;
 mod docs;
 mod mcp;
 mod modeles3d;
@@ -10,7 +9,6 @@ mod projects;
 mod roblox;
 mod theme;
 
-use bridge::Bridge;
 use eframe::egui::{self, Color32, RichText};
 use projects::{Project, Saved, STEPS};
 use roblox::{fmt_num, Asset, GameStats};
@@ -18,9 +16,8 @@ use serde_json::json;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use theme::*;
 
-/// Le plugin Studio est intégré dans l'exe : un clic l'installe.
-const PLUGIN_SOURCE: &str = include_str!("../plugin/RobloxIA.server.lua");
-const PLUGIN_FILE: &str = "RobloxIA.lua";
+/// Nom de l'ancien plugin maison, supprimé au démarrage (tout passe par le MCP de Studio).
+const OLD_PLUGIN_FILE: &str = "RobloxIA.lua";
 
 const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 const YELLOW: Color32 = Color32::from_rgb(251, 191, 36);
@@ -67,6 +64,8 @@ pub enum Msg {
     Tree(usize, String, Result<String, String>),
     /// Fin d'un tour de chat de la page Projet.
     Chat(usize, String, ai::Turn),
+    /// Place ouverte dans Studio (relue toutes les 10 s), ou pourquoi Studio est injoignable.
+    Place(Result<serde_json::Value, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -83,8 +82,6 @@ enum Page {
 }
 
 struct App {
-    bridge: Bridge,
-    server_error: Option<String>,
     page: Page,
     log: Vec<(bool, String)>,
     tx: Sender<Msg>,
@@ -108,10 +105,8 @@ struct App {
     catalog_busy: bool,
     // Jeux
     new_project: String,
-    /// Compte d'objets de la place ouverte, renvoyé par l'ordre « stats » du plugin.
-    place: Option<serde_json::Value>,
-    place_order: u64,
-    was_connected: bool,
+    /// Compte d'objets de la place ouverte (lu par le MCP de Studio), ou pourquoi Studio est injoignable.
+    place: Result<serde_json::Value, String>,
     // Construire / code
     part_name: String,
     color: [f32; 3],
@@ -133,24 +128,17 @@ struct App {
 impl App {
     fn new() -> Self {
         let saved = Saved::load();
-        let bridge = Bridge::with_token(saved.bridge_token.clone());
-        let server_error = bridge.start_server().err();
         let mut log = vec![];
-        if server_error.is_none() {
-            log.push((true, format!("Serveur local prêt sur 127.0.0.1:{}", bridge::PORT)));
-        }
-        // Plugin déjà installé mais ancien (ou sans le bon jeton) : on le met à jour tout seul.
-        if let Some(path) = plugins_dir().map(|d| d.join(PLUGIN_FILE)) {
-            let fresh = plugin_source(&saved.bridge_token);
-            if path.exists() && std::fs::read_to_string(&path).ok().as_deref() != Some(fresh.as_str()) && std::fs::write(&path, fresh).is_ok() {
-                log.push((true, "Plugin Studio mis à jour : redémarre Studio s'il est ouvert.".into()));
+        // L'ancien plugin maison ne sert plus : on l'enlève pour qu'il n'appelle plus l'appli.
+        if let Some(path) = plugins_dir().map(|d| d.join(OLD_PLUGIN_FILE)).filter(|p| p.exists()) {
+            if std::fs::remove_file(&path).is_ok() {
+                log.push((true, "Ancien plugin Roblox IA supprimé : tout passe par le serveur MCP de Studio.".into()));
             }
         }
         let (tx, rx) = channel();
+        watch_studio(tx.clone());
         let last_saved = saved.to_json();
         let mut app = Self {
-            bridge,
-            server_error,
             page: Page::Agents,
             log,
             tx,
@@ -169,9 +157,7 @@ impl App {
             catalog: None,
             catalog_busy: false,
             new_project: String::new(),
-            place: None,
-            place_order: 0,
-            was_connected: false,
+            place: Err("Recherche de Studio…".into()),
             part_name: "PartIA".into(),
             color: [0.55, 0.36, 0.96],
             size: [8.0, 1.0, 8.0],
@@ -210,6 +196,13 @@ impl App {
                 }
             }
             Msg::PipelineEnd => self.agents_busy = false,
+            Msg::Place(Ok(v)) => {
+                if self.place.is_err() {
+                    self.info(format!("Studio connecté : « {} »", v["place"].as_str().unwrap_or("?")));
+                }
+                self.apply_place(v);
+            }
+            Msg::Place(Err(e)) => self.place = Err(e),
             Msg::Analytics(i, universe, r) => {
                 if let Some(p) = self.saved.projects.get_mut(i).filter(|p| matches!(&p.stats, Some(Ok(s)) if s.universe_id == universe)) {
                     p.analytics = Some(r);
@@ -292,21 +285,20 @@ impl App {
         }
     }
 
-    fn install_plugin(&mut self) {
-        let Some(dir) = plugins_dir() else {
-            self.log.push((false, "Dossier des plugins Roblox introuvable (LOCALAPPDATA absent).".into()));
-            return;
-        };
-        let path = dir.join(PLUGIN_FILE);
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, plugin_source(&self.saved.bridge_token))) {
-            Ok(_) => self.info(format!("Plugin installé : {}. Redémarre Studio s'il était ouvert.", path.display())),
-            Err(e) => self.log.push((false, format!("Échec de l'installation du plugin : {e}"))),
-        }
+    /// Une action dans Studio, dans un thread : le résultat va au journal.
+    fn studio_do(&mut self, what: String, f: impl FnOnce(&mcp::Mcp) -> Result<String, String> + Send + 'static) {
+        self.info(format!("Studio : {what}…"));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let Some(m) = connect_studio(&tx) else { return };
+            let r = f(&m);
+            let _ = tx.send(Msg::Log(r.is_ok(), format!("Studio : {what} : {}", r.unwrap_or_else(|e| e))));
+        });
     }
 
     fn start_agents(&mut self) {
-        if self.bridge.studio_connected().is_none() && mcp::bat_path().is_none() {
-            self.log.push((false, "Agents : connecte d'abord Studio (serveur MCP activé, ou plugin installé + place ouverte).".into()));
+        if mcp::bat_path().is_none() {
+            self.log.push((false, "Agents : active d'abord le serveur MCP de Studio (Studio > Assistant > Gérer les serveurs MCP > « Enable Studio as MCP server »).".into()));
             self.page = Page::Log;
             return;
         }
@@ -315,16 +307,17 @@ impl App {
         self.agent_state = Default::default();
         self.agent_code = Default::default();
         self.plan = None;
-        let (cfg, req, bridge, tx) = (self.saved.ai.clone(), self.request.clone(), self.bridge.clone(), self.tx.clone());
+        let (cfg, req, tx) = (self.saved.ai.clone(), self.request.clone(), self.tx.clone());
         let plan_first = self.plan_first;
         std::thread::spawn(move || {
             if plan_first {
                 if let Some(p) = ai::make_plan(&cfg, &req, &tx) {
                     let _ = tx.send(Msg::Plan(p));
                 }
+            } else if let Some(mcp) = connect_studio(&tx) {
+                ai::run_pipeline(cfg, req, &mcp, tx)
             } else {
-                let mcp = connect_studio(&tx);
-                ai::run_pipeline(cfg, req, bridge, mcp, tx)
+                let _ = tx.send(Msg::PipelineEnd);
             }
         });
     }
@@ -333,10 +326,14 @@ impl App {
     fn build_plan(&mut self, tasks: Vec<String>) {
         self.agents_busy = true;
         self.run_project = self.saved.current;
-        let (cfg, req, bridge, tx) = (self.saved.ai.clone(), self.request.clone(), self.bridge.clone(), self.tx.clone());
-        std::thread::spawn(move || {
-            let mcp = connect_studio(&tx);
-            ai::build(cfg, req, tasks, bridge, mcp, tx)
+        let (cfg, req, tx) = (self.saved.ai.clone(), self.request.clone(), self.tx.clone());
+        std::thread::spawn(move || match connect_studio(&tx) {
+            Some(mcp) => {
+                ai::build(cfg, req, tasks, &mcp, tx);
+            }
+            None => {
+                let _ = tx.send(Msg::PipelineEnd);
+            }
         });
     }
 
@@ -360,10 +357,6 @@ impl App {
         });
     }
 
-    fn ask_place_stats(&mut self) {
-        self.place_order = self.bridge.send("stats", json!({}));
-    }
-
     /// Coche les étapes que la place ouverte a déjà commencées (sans jamais décocher).
     fn apply_place(&mut self, v: serde_json::Value) {
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
@@ -381,7 +374,7 @@ impl App {
         if fill_id {
             self.refresh_stats(self.saved.current);
         }
-        self.place = Some(v);
+        self.place = Ok(v);
     }
 
     fn refresh_all_stats(&mut self) {
@@ -423,10 +416,9 @@ impl App {
 
         // Pousse la carte d'état en bas du menu.
         ui.add_space((ui.available_height() - 140.0).max(0.0));
-        let (dot, title, detail) = match (&self.server_error, self.bridge.studio_connected()) {
-            (Some(err), _) => (RED, "Serveur bloqué".to_string(), err.clone()),
-            (None, Some(place)) => (GREEN, "Studio connecté".to_string(), place),
-            (None, None) => (YELLOW, "En attente de Studio".to_string(), "Ouvre une place dans Studio".to_string()),
+        let (dot, title, detail) = match &self.place {
+            Ok(v) => (GREEN, "Studio connecté", v["place"].as_str().unwrap_or("?").to_string()),
+            Err(e) => (YELLOW, "En attente de Studio", e.clone()),
         };
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -434,12 +426,7 @@ impl App {
                 ui.label(RichText::new(title).strong());
             });
             ui.label(RichText::new(detail).color(MUTED).small());
-            let mode = if mcp::bat_path().is_some() { "Mode : MCP officiel de Studio" } else { "Mode : plugin maison" };
-            ui.label(RichText::new(mode).color(BLUE).small());
-            ui.add_space(8.0);
-            if ui.add(egui::Button::new("Installer le plugin").wrap_mode(egui::TextWrapMode::Extend).min_size(egui::vec2(ui.available_width(), 30.0))).clicked() {
-                self.install_plugin();
-            }
+            ui.label(RichText::new("Via le serveur MCP officiel de Studio").color(BLUE).small());
         });
     }
 
@@ -547,10 +534,10 @@ impl App {
     fn refresh_tree(&mut self) {
         let Some(p) = self.saved.projects.get(self.saved.current) else { return };
         self.tree_busy = true;
-        let (i, name, bridge, tx) = (self.saved.current, p.name.clone(), self.bridge.clone(), self.tx.clone());
+        let (i, name, tx) = (self.saved.current, p.name.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let mcp = if mcp::bat_path().is_some() { connect_studio(&tx) } else { None };
-            let _ = tx.send(Msg::Tree(i, name, ai::read_tree(&bridge, &mcp)));
+            let tree = connect_studio(&tx).ok_or("Studio n'est pas joignable".to_string()).and_then(|m| m.run_luau(ai::TREE_LUAU));
+            let _ = tx.send(Msg::Tree(i, name, tree));
         });
     }
 
@@ -571,12 +558,11 @@ impl App {
         self.run_project = i;
         self.agent_state = Default::default();
         self.agent_code = Default::default();
-        let (cfg, bridge, tx) = (self.saved.ai.clone(), self.bridge.clone(), self.tx.clone());
+        let (cfg, tx) = (self.saved.ai.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let studio = bridge.studio_connected().is_some() || mcp::bat_path().is_some();
-            let mcp = if studio { connect_studio(&tx) } else { None };
+            let mcp = if mcp::bat_path().is_some() { connect_studio(&tx) } else { None };
             // L'arbre est relu à chaque message pour que le chef voie la place telle qu'elle est.
-            let tree = match studio.then(|| ai::read_tree(&bridge, &mcp)) {
+            let tree = match mcp.as_ref().map(|m| m.run_luau(ai::TREE_LUAU)) {
                 Some(Ok(t)) => {
                     let _ = tx.send(Msg::Tree(i, name.clone(), Ok(t.clone())));
                     t
@@ -584,7 +570,7 @@ impl App {
                 _ => old_tree,
             };
             let context = format!("{context}Arbre de la place dans Studio :\n{}\n", if tree.is_empty() { "(inconnu)" } else { &tree });
-            let turn = ai::chat_turn(cfg, context, text, studio, bridge, mcp, tx.clone());
+            let turn = ai::chat_turn(cfg, context, text, mcp.as_ref(), tx.clone());
             let _ = tx.send(Msg::Chat(i, name, turn));
         });
     }
@@ -802,8 +788,7 @@ impl App {
             }
         }
         if let Some((id, name)) = insert {
-            let n = self.bridge.send("insert_asset", json!({ "id": id }));
-            self.info(format!("Ordre #{n} envoyé : insérer « {name} » ({id})"));
+            self.studio_do(format!("insérer « {name} » ({id})"), move |m| m.insert_asset(id));
         }
     }
 
@@ -834,7 +819,7 @@ impl App {
                 }
             }
         });
-        if let Some(v) = &self.place {
+        if let Ok(v) = &self.place {
             let n = |k: &str| v[k].as_u64().unwrap_or(0);
             ui.label(
                 RichText::new(format!(
@@ -1100,17 +1085,8 @@ impl App {
             });
             ui.add_space(20.0);
             if primary_button(ui, "Créer la pièce dans Studio").clicked() {
-                let id = self.bridge.send(
-                    "create_part",
-                    json!({
-                        "name": self.part_name,
-                        "color": self.color,
-                        "size": self.size,
-                        "position": self.position,
-                        "anchored": self.anchored,
-                    }),
-                );
-                self.info(format!("Ordre #{id} envoyé : créer « {} »", self.part_name));
+                let code = undoable(&part_luau(&self.part_name, self.color, self.size, self.position, self.anchored));
+                self.studio_do(format!("créer « {} »", self.part_name), move |m| m.run_luau(&code));
             }
         });
         ui.add_space(12.0);
@@ -1129,12 +1105,11 @@ impl App {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, "Exécuter dans Studio").clicked() {
-                    let id = self.bridge.send("run_code", json!({ "code": self.code }));
-                    self.info(format!("Ordre #{id} envoyé : exécuter le code"));
+                    let code = undoable(&self.code);
+                    self.studio_do("exécuter le code".into(), move |m| m.run_luau(&code));
                 }
                 if secondary_button(ui, "Ping").clicked() {
-                    let id = self.bridge.send("ping", json!({}));
-                    self.info(format!("Ordre #{id} envoyé : ping"));
+                    self.studio_do("ping".into(), |m| m.run_luau("return \"pong depuis « \" .. game.Name .. \" »\""));
                 }
             });
         });
@@ -1153,24 +1128,59 @@ impl App {
     }
 }
 
-/// Le plugin avec le jeton secret de ce PC.
-fn plugin_source(token: &str) -> String {
-    PLUGIN_SOURCE.replace("__ROBLOXIA_TOKEN__", token)
+/// Entoure le code d'un enregistrement d'historique pour que Ctrl+Z l'annule dans Studio.
+fn undoable(code: &str) -> String {
+    format!(
+        "local CHS = game:GetService(\"ChangeHistoryService\")\nlocal _, rec = pcall(CHS.TryBeginRecording, CHS, \"Roblox IA\")\nlocal ok, res = pcall(function()\n{code}\nend)\nif rec then\n\tCHS:FinishRecording(rec, if ok then Enum.FinishRecordingOperation.Commit else Enum.FinishRecordingOperation.Cancel)\nend\nif not ok then\n\terror(res, 0)\nend\nreturn if res ~= nil then tostring(res) else \"code exécuté\""
+    )
 }
 
-/// Le serveur MCP officiel de Studio d'abord ; le plugin maison sinon.
+/// Luau qui crée une pièce dans Workspace (page Construire).
+fn part_luau(name: &str, color: [f32; 3], size: [f32; 3], pos: [f32; 3], anchored: bool) -> String {
+    // {:?} donne une chaîne entre guillemets avec ses caractères échappés, lisible par Luau.
+    format!(
+        "local part = Instance.new(\"Part\")\npart.Name = {name:?}\npart.Size = Vector3.new({}, {}, {})\npart.Position = Vector3.new({}, {}, {})\npart.Anchored = {anchored}\npart.Color = Color3.new({}, {}, {})\npart.Parent = workspace\nreturn \"pièce « \" .. part.Name .. \" » créée dans Workspace\"",
+        size[0], size[1], size[2], pos[0], pos[1], pos[2], color[0], color[1], color[2]
+    )
+}
+
+/// Le serveur MCP officiel de Studio ; None (et une ligne au journal) s'il est injoignable.
 fn connect_studio(tx: &Sender<Msg>) -> Option<mcp::Mcp> {
-    match mcp::bat_path().map(|_| mcp::Mcp::connect_official()) {
-        Some(Ok(m)) => {
-            let _ = tx.send(Msg::Log(true, format!("Mode MCP officiel de Studio{}", if m.can_playtest() { " (avec test du jeu)" } else { "" })));
-            Some(m)
+    mcp::Mcp::connect_official()
+        .inspect_err(|e| {
+            let _ = tx.send(Msg::Log(false, format!("Studio injoignable : {e}")));
+        })
+        .ok()
+}
+
+/// Voyant de connexion : toutes les 10 s, relit la place ouverte par le MCP de Studio.
+/// Garde la même connexion tant qu'elle marche, pour ne pas relancer mcp.bat à chaque fois.
+fn watch_studio(tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let mut conn: Option<mcp::Mcp> = None;
+        loop {
+            if conn.is_none() {
+                conn = mcp::Mcp::connect_official()
+                    .inspect_err(|e| {
+                        let _ = tx.send(Msg::Place(Err(e.clone())));
+                    })
+                    .ok();
+            }
+            if let Some(m) = &conn {
+                let r = m.run_luau(mcp::PLACE_LUAU).and_then(|t| {
+                    let json = t.find('{').zip(t.rfind('}')).map(|(a, b)| &t[a..=b]).unwrap_or(&t);
+                    serde_json::from_str(json).map_err(|e| format!("réponse de Studio illisible : {e}"))
+                });
+                if r.is_err() {
+                    conn = None;
+                }
+                if tx.send(Msg::Place(r)).is_err() {
+                    return; // l'appli est fermée
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
-        Some(Err(e)) => {
-            let _ = tx.send(Msg::Log(false, format!("MCP de Studio indisponible ({e}) : plugin maison utilisé")));
-            None
-        }
-        None => None,
-    }
+    });
 }
 
 /// Stats avancées : chiffres clés + courbe des joueurs par jour.
@@ -1284,32 +1294,8 @@ impl eframe::App for App {
         // Rafraîchit l'écran régulièrement pour voir les réponses de Studio et des agents.
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
 
-        let connected = self.bridge.studio_connected().is_some();
-        if connected && !self.was_connected {
-            self.ask_place_stats();
-        }
-        self.was_connected = connected;
-
-        let mut changed = false;
-        for r in self.bridge.take_results() {
-            if r.id == self.place_order {
-                match serde_json::from_str(&r.message) {
-                    Ok(v) if r.ok => self.apply_place(v),
-                    _ => self.log.push((false, format!("Stats de la place : {}", r.message))),
-                }
-                continue;
-            }
-            changed |= r.ok;
-            let status = if r.ok { "OK" } else { "ERREUR" };
-            self.log.push((r.ok, format!("Ordre #{} : {status} {}", r.id, r.message)));
-        }
         while let Ok(m) = self.rx.try_recv() {
-            // Un agent a fini une étape : on recompte la place.
-            changed |= matches!(m, Msg::StepDone(_) | Msg::PipelineEnd);
             self.handle(m);
-        }
-        if changed && connected {
-            self.ask_place_stats();
         }
 
         egui::SidePanel::left("nav")
@@ -1354,4 +1340,16 @@ fn load_png(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::Texture
     let size = [img.width() as usize, img.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     Some(ctx.load_texture("apercu-modele", color, Default::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn part_luau_is_valid() {
+        let code = super::part_luau("Pièce \"test\"", [1.0, 0.5, 0.0], [4.0, 1.0, 4.0], [0.0, 5.0, 0.0], true);
+        assert_eq!(crate::ai::check_syntax(&code), Ok(()));
+        assert!(code.contains("part.Anchored = true"));
+        assert_eq!(crate::ai::check_syntax(&super::undoable(&code)), Ok(()));
+        assert_eq!(crate::ai::check_syntax(&super::undoable("print(1)")), Ok(()));
+    }
 }
