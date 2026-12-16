@@ -23,6 +23,10 @@ pub struct Project {
     // Mémoire du jeu (page Projet).
     /// Plan du jeu, en texte libre.
     pub plan: String,
+    /// Le plan tel que validé par le créateur : le plan est validé tant qu'il n'a pas changé depuis.
+    pub plan_validated: String,
+    /// Modèle de départ choisi (« Obby », « Tycoon ») ou vide.
+    pub template: String,
     /// Dernier arbre de la place lu dans Studio, et sa date.
     pub place_tree: String,
     pub place_tree_date: String,
@@ -111,9 +115,14 @@ impl Project {
         }
     }
 
+    /// Vrai si le plan existe et n'a pas été modifié depuis sa validation : la construction peut commencer.
+    pub fn plan_ok(&self) -> bool {
+        !self.plan.trim().is_empty() && self.plan == self.plan_validated
+    }
+
     /// Ce que le chef doit savoir du jeu (l'arbre de la place est ajouté à part, il peut être plus récent).
     pub fn context(&self) -> String {
-        let mut s = format!("Jeu : {}\nPlan du jeu :\n{}\n", self.name, if self.plan.trim().is_empty() { "(pas encore de plan)" } else { self.plan.trim() });
+        let mut s = format!("Jeu : {}\nPlan du jeu{} :\n{}\n", self.name, if self.plan_ok() { " (validé par le créateur)" } else { "" }, if self.plan.trim().is_empty() { "(pas encore de plan)" } else { self.plan.trim() });
         if !self.decisions.is_empty() {
             s += "Décisions prises :\n";
             for d in &self.decisions {
@@ -238,6 +247,12 @@ mod tests {
         let b = &back.projects[0];
         assert_eq!((b.plan.as_str(), b.place_tree.as_str()), ("Un obby de 10 niveaux", "Workspace (Workspace)"));
         assert_eq!(b.decisions.len(), 1);
+        assert!(!b.plan_ok());
+        let mut v = b.clone();
+        v.plan_validated = v.plan.clone();
+        assert!(v.plan_ok() && v.context().contains("(validé par le créateur)"));
+        v.plan += " de plus";
+        assert!(!v.plan_ok(), "modifier le plan annule la validation");
         assert_eq!(b.work, p.work);
         assert_eq!(b.chat, p.chat);
         let c = b.context();
