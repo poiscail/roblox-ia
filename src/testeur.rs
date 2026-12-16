@@ -176,7 +176,7 @@ fn fix(cfg: &AiConfig, request: &str, work: &mut Work, bugs: &[String], mcp: &Mc
 
 /// Enregistre la capture dans %APPDATA%\RobloxIA\tests\capture.png et renvoie son chemin.
 fn save_capture(bytes: &[u8]) -> Option<String> {
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let dir = base.join("RobloxIA").join("tests");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join("capture.png");
