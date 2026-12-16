@@ -9,6 +9,7 @@ mod modeles3d;
 mod projects;
 mod roblox;
 mod theme;
+mod traduction;
 
 use bridge::Bridge;
 use eframe::egui::{self, Color32, RichText};
@@ -67,6 +68,7 @@ pub enum Msg {
     Tree(usize, String, Result<String, String>),
     /// Fin d'un tour de chat de la page Projet.
     Chat(usize, String, ai::Turn),
+    Traduction(traduction::Traduction),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -74,6 +76,7 @@ enum Page {
     Project,
     Agents,
     Models,
+    Translate,
     Build,
     Code,
     Catalog,
@@ -128,6 +131,11 @@ struct App {
     chat_input: String,
     new_decision: String,
     tree_busy: bool,
+    // Traduction
+    langs: String,
+    description: String,
+    translation: Option<traduction::Traduction>,
+    translate_busy: bool,
 }
 
 impl App {
@@ -185,6 +193,10 @@ impl App {
             chat_input: String::new(),
             new_decision: String::new(),
             tree_busy: false,
+            langs: traduction::DEFAULT_LANGS.into(),
+            description: String::new(),
+            translation: None,
+            translate_busy: false,
         };
         app.refresh_all_stats();
         app
@@ -273,6 +285,14 @@ impl App {
                     p.add_decision(&turn.decision);
                     p.add_chat("chef", "", &format!("Décision retenue : {}", turn.decision));
                 }
+            }
+            Msg::Traduction(t) => {
+                self.translate_busy = false;
+                match &t.ui {
+                    Ok(s) => self.info(format!("Agent Traduction : {s}")),
+                    Err(e) => self.log.push((false, format!("Agent Traduction (interface) : {e}"))),
+                }
+                self.translation = Some(t);
             }
             Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
             Msg::Imported(Ok(games)) => {
@@ -408,6 +428,7 @@ impl App {
             (Page::Project, "📁", "Projet"),
             (Page::Agents, "🤖", "Agents IA"),
             (Page::Models, "◆", "Modèles 3D"),
+            (Page::Translate, "🌐", "Traduction"),
             (Page::Catalog, "🛒", "Catalogue"),
             (Page::Games, "📊", "Mes jeux"),
             (Page::Build, "⬛", "Construire"),
@@ -1078,6 +1099,57 @@ impl App {
         });
     }
 
+    fn page_translate(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Traduction", "L'agent traduit l'interface ouverte dans Studio et la description du jeu.");
+        card(ui, |ui| {
+            ui.label(RichText::new("Langues (codes Roblox)").color(MUTED));
+            ui.add(egui::TextEdit::singleline(&mut self.langs).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Description du jeu (facultatif)").color(MUTED));
+            ui.add(egui::TextEdit::multiline(&mut self.description).desired_rows(3).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let busy = self.translate_busy;
+                if ui.add_enabled_ui(!busy, |ui| primary_button(ui, "Traduire")).inner.clicked() {
+                    self.translate_busy = true;
+                    let langs = traduction::parse_langs(&self.langs);
+                    let (cfg, desc, bridge, tx) = (self.saved.ai.clone(), self.description.clone(), self.bridge.clone(), self.tx.clone());
+                    self.info("Agent Traduction lancé…".into());
+                    std::thread::spawn(move || {
+                        let mcp = connect_studio(&tx);
+                        let _ = tx.send(Msg::Traduction(traduction::run_agent(&cfg, &langs, &desc, &bridge, &mcp)));
+                    });
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+            ui.label(RichText::new("Les textes de StarterGui vont dans LocalizationService > RobloxIA_Traductions : Roblox les affiche dans la langue du joueur.").color(MUTED).small());
+        });
+        ui.add_space(12.0);
+        let Some(t) = &self.translation else { return };
+        card(ui, |ui| {
+            match &t.ui {
+                Ok(s) => ui.label(RichText::new(format!("Interface : {s}")).color(GREEN)),
+                Err(e) => ui.label(RichText::new(format!("Interface : {e}")).color(RED)),
+            };
+            if t.description.is_empty() {
+                return;
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("À coller dans le Creator Dashboard > Localisation").color(MUTED));
+            for (lang, text) in &t.description {
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Copier").clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                    ui.label(RichText::new(lang).strong());
+                    ui.label(text);
+                });
+            }
+        });
+    }
+
     fn page_build(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Construire", "Crée une pièce dans la place ouverte.");
         card(ui, |ui| {
@@ -1330,6 +1402,7 @@ impl eframe::App for App {
                     Page::Project => self.page_project(ui),
                     Page::Agents => self.page_agents(ui),
                     Page::Models => self.page_models(ui),
+                    Page::Translate => self.page_translate(ui),
                     Page::Build => self.page_build(ui),
                     Page::Code => self.page_code(ui),
                     Page::Catalog => self.page_catalog(ui),

@@ -45,12 +45,17 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - Le bouton « Installer Sculta » lance l'installeur officiel (dans `%LOCALAPPDATA%\sculta\bin`).
 - Sculta est sous licence GPL-3 : l'appli l'appelle comme programme externe, son code n'est pas copié ici.
 
+## Traduction
+
+Page « Traduction » : choisis les langues (codes Roblox, ex. `en, es, pt, de`). L'agent lit les textes des interfaces de `StarterGui`, les fait traduire par l'IA et les range dans `LocalizationService > RobloxIA_Traductions` : Roblox affiche alors chaque texte dans la langue du joueur, sans script. Une description du jeu peut aussi être traduite, à coller dans le Creator Dashboard > Localisation. La [traduction automatique de Roblox](https://create.roblox.com/docs/production/localization/automatic-translations) reste possible en plus.
+
 ## Comment ça marche
 
 - `src/bridge.rs` : petit serveur local sur 127.0.0.1:34872. Le plugin lit les ordres (`GET /poll`) et renvoie les résultats (`POST /result`).
 - `src/main.rs` : la fenêtre (egui) et ses pages ; `src/theme.rs` : le thème violet/noir/bleu.
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
+- `src/traduction.rs` : agent Traduction (LocalizationTable + description).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.
