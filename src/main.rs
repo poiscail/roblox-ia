@@ -7,6 +7,7 @@ mod docs;
 mod mcp;
 mod modeles3d;
 mod projects;
+mod references;
 mod roblox;
 mod theme;
 
@@ -67,6 +68,8 @@ pub enum Msg {
     Tree(usize, String, Result<String, String>),
     /// Fin d'un tour de chat de la page Projet.
     Chat(usize, String, ai::Turn),
+    /// (position du projet, son nom, image de référence analysée).
+    Reference(usize, String, Result<references::Reference, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -128,6 +131,8 @@ struct App {
     chat_input: String,
     new_decision: String,
     tree_busy: bool,
+    /// Images de référence en cours d'analyse.
+    refs_busy: usize,
 }
 
 impl App {
@@ -185,6 +190,7 @@ impl App {
             chat_input: String::new(),
             new_decision: String::new(),
             tree_busy: false,
+            refs_busy: 0,
         };
         app.refresh_all_stats();
         app
@@ -274,6 +280,16 @@ impl App {
                     p.add_chat("chef", "", &format!("Décision retenue : {}", turn.decision));
                 }
             }
+            Msg::Reference(i, name, r) => {
+                self.refs_busy = self.refs_busy.saturating_sub(1);
+                match r {
+                    Ok(r) => match self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                        Some(p) => p.references.push(r),
+                        None => self.log.push((false, "Image de référence : le jeu a changé de nom, image ignorée.".into())),
+                    },
+                    Err(e) => self.log.push((false, format!("Image de référence : {e}"))),
+                }
+            }
             Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
             Msg::Imported(Ok(games)) => {
                 let mut added = 0;
@@ -315,7 +331,9 @@ impl App {
         self.agent_state = Default::default();
         self.agent_code = Default::default();
         self.plan = None;
-        let (cfg, req, bridge, tx) = (self.saved.ai.clone(), self.request.clone(), self.bridge.clone(), self.tx.clone());
+        let style = self.saved.projects.get(self.saved.current).map(|p| references::context(&p.references)).unwrap_or_default();
+        let req = if style.is_empty() { self.request.clone() } else { format!("{}\n{style}", self.request) };
+        let (cfg, bridge, tx) = (self.saved.ai.clone(), self.bridge.clone(), self.tx.clone());
         let plan_first = self.plan_first;
         std::thread::spawn(move || {
             if plan_first {
@@ -554,6 +572,17 @@ impl App {
         });
     }
 
+    /// Analyse une image glissée dans la fenêtre (dans un thread) et l'ajoute au jeu actif.
+    fn add_reference(&mut self, path: std::path::PathBuf) {
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get(i) else { return };
+        self.refs_busy += 1;
+        let (name, cfg, tx) = (p.name.clone(), self.saved.ai.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Reference(i, name, references::add(&cfg, &path)));
+        });
+    }
+
     /// Envoie le message du chat au chef, avec la mémoire du jeu (dans un thread).
     fn send_chat(&mut self) {
         let text = self.chat_input.trim().to_string();
@@ -607,7 +636,13 @@ impl App {
         ui.add_space(8.0);
         let busy = self.agents_busy;
         let tree_busy = self.tree_busy;
+        let refs_busy = self.refs_busy;
         let (mut send, mut refresh) = (false, false);
+        // Images glissées dans la fenêtre pendant que la page Projet est ouverte.
+        let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        for path in dropped {
+            self.add_reference(path);
+        }
         let Some(p) = self.saved.projects.get_mut(self.saved.current) else { return };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Chat
@@ -648,6 +683,35 @@ impl App {
             card(ui, |ui| {
                 ui.label(RichText::new("Plan du jeu").strong());
                 ui.add(egui::TextEdit::multiline(&mut p.plan).desired_rows(4).desired_width(f32::INFINITY).hint_text("Genre, objectif, niveaux, boutique…"));
+            });
+            ui.add_space(12.0);
+            // Images de référence
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Images de référence").strong());
+                    if refs_busy > 0 {
+                        ui.spinner();
+                        ui.label(RichText::new("L'IA regarde l'image…").color(MUTED).small());
+                    }
+                });
+                ui.label(RichText::new("Glisse ici la capture d'un jeu que tu aimes (PNG ou JPEG) : l'IA en tire le style, que le chef et les agents Map et Interface suivront. Il faut une clé gratuite Gemini ou Groq.").color(MUTED).small());
+                let mut remove = None;
+                for (k, r) in p.references.iter_mut().enumerate() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Image::new(format!("file://{}", r.file.replace('\\', "/"))).max_width(160.0).max_height(100.0));
+                        ui.vertical(|ui| {
+                            ui.add(egui::TextEdit::multiline(&mut r.style).desired_rows(4).desired_width(f32::INFINITY));
+                            if ui.small_button("Supprimer").clicked() {
+                                remove = Some(k);
+                            }
+                        });
+                    });
+                }
+                if let Some(k) = remove {
+                    let r = p.references.remove(k);
+                    let _ = std::fs::remove_file(r.file);
+                }
             });
             ui.add_space(12.0);
             // Arbre de la place

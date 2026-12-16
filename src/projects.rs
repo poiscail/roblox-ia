@@ -29,6 +29,8 @@ pub struct Project {
     pub decisions: Vec<Decision>,
     pub work: Vec<Work>,
     pub chat: Vec<ChatMsg>,
+    /// Images de référence et le style qu'on en a tiré.
+    pub references: Vec<crate::references::Reference>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
@@ -114,6 +116,7 @@ impl Project {
     /// Ce que le chef doit savoir du jeu (l'arbre de la place est ajouté à part, il peut être plus récent).
     pub fn context(&self) -> String {
         let mut s = format!("Jeu : {}\nPlan du jeu :\n{}\n", self.name, if self.plan.trim().is_empty() { "(pas encore de plan)" } else { self.plan.trim() });
+        s += &crate::references::context(&self.references);
         if !self.decisions.is_empty() {
             s += "Décisions prises :\n";
             for d in &self.decisions {

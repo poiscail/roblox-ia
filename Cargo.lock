@@ -3131,6 +3131,7 @@ dependencies = [
 name = "roblox-ia"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "eframe",
  "egui_extras",
  "egui_plot",
