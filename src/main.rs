@@ -11,6 +11,7 @@ mod modeles3d;
 mod projects;
 mod publier;
 mod references;
+mod quota;
 mod roblox;
 mod theme;
 mod traduction;
@@ -567,7 +568,10 @@ impl App {
                 }
                 ui.checkbox(&mut self.plan_first, "Voir le plan avant de construire");
             });
-            ui.label(RichText::new(format!("IA : {} ({}). À changer dans Réglages.", self.saved.ai.model, short_host(&self.saved.ai.url))).color(MUTED).small());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("IA : {} ({}). À changer dans Réglages.", self.saved.ai.model, short_host(&self.saved.ai.url))).color(MUTED).small());
+                quota_gauge(ui, &self.saved.ai.url);
+            });
             if self.saved.ai.url.contains("pollinations") {
                 ui.label(RichText::new("L'IA gratuite sans clé ne répond qu'une fois toutes les 45 s : compte ~4 min. Une clé Groq ou Gemini gratuite va bien plus vite.").color(MUTED).small());
             }
@@ -1245,7 +1249,7 @@ impl App {
         let mut test = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card(ui, |ui| {
-                egui::Grid::new("presets").num_columns(4).spacing([14.0, 10.0]).show(ui, |ui| {
+                egui::Grid::new("presets").num_columns(5).spacing([14.0, 10.0]).show(ui, |ui| {
                     for p in &ai::PRESETS {
                         let used = self.saved.ai.url == p.url;
                         ui.vertical(|ui| {
@@ -1268,6 +1272,21 @@ impl App {
                             let key = self.saved.ai.keys.get(p.name).cloned().unwrap_or_default();
                             test = Some((p.name.to_string(), ai::AiConfig { key, ..p.config() }));
                         }
+                        ui.horizontal(|ui| {
+                            quota_gauge(ui, p.url);
+                            // Seul OpenRouter donne son quota du jour sans faire d'appel à l'IA.
+                            if p.name == "OpenRouter" && ui.small_button("⟳").on_hover_text("Lire le quota du jour").clicked() {
+                                let key = self.saved.ai.keys.get(p.name).cloned().unwrap_or_default();
+                                let tx = self.tx.clone();
+                                std::thread::spawn(move || {
+                                    let r = quota::refresh_openrouter(p.url, &key);
+                                    let _ = tx.send(match r {
+                                        Ok(q) => Msg::Log(true, format!("OpenRouter : {} requêtes gratuites restantes aujourd'hui", q.remaining.unwrap_or(0))),
+                                        Err(e) => Msg::Log(false, format!("OpenRouter, quota illisible : {e}")),
+                                    });
+                                });
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -1690,6 +1709,26 @@ fn progress_bar(ui: &mut egui::Ui, fraction: f32) {
         gradient_rect(ui.painter(), done, VIOLET, BLUE);
     }
     ui.label(RichText::new(format!("{:.0} % terminé", fraction * 100.0)).color(MUTED).small());
+}
+
+/// Jauge du quota d'une IA : barre si le service donne son plafond, sinon le nombre d'appels du jour.
+fn quota_gauge(ui: &mut egui::Ui, url: &str) {
+    let q = quota::get(url);
+    let wait = q.wait_secs();
+    if let Some(f) = q.fraction() {
+        let color = if f < 0.1 { RED } else if f < 0.3 { YELLOW } else { GREEN };
+        let text = format!("{} / {}", q.remaining.unwrap_or(0), q.limit.unwrap_or(0));
+        ui.add(egui::ProgressBar::new(f).desired_width(120.0).fill(color).text(text))
+            .on_hover_text("Requêtes restantes aujourd'hui");
+    } else {
+        ui.label(RichText::new(format!("{} appel(s) aujourd'hui", q.used_today)).color(MUTED).small());
+    }
+    if wait > 0 {
+        let t = if wait >= 3600 { format!("{} h", wait / 3600) } else if wait >= 60 { format!("{} min", wait / 60) } else { format!("{wait} s") };
+        ui.label(RichText::new(format!("en pause {t}, bascule")).color(YELLOW).small());
+        // Le décompte doit bouger même sans autre événement.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    }
 }
 
 pub fn short_host(url: &str) -> &str {

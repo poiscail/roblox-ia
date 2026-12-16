@@ -157,8 +157,15 @@ pub fn chat(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let list = candidates(cfg);
     let mut errors = vec![];
     for (i, c) in list.iter().enumerate() {
+        let last = i + 1 == list.len();
+        // Quota épuisé (vu à un appel précédent) : on passe tout de suite au suivant.
+        let wait = crate::quota::get(&c.url).wait_secs();
+        if wait > 0 && !last {
+            errors.push(format!("{} : quota atteint, réessai dans {wait} s", crate::short_host(&c.url)));
+            continue;
+        }
         // Seul le dernier recours attend la fin d'une limite ; les autres passent la main tout de suite.
-        let r = if i + 1 == list.len() { chat_retry(c, messages) } else { chat_once(c, messages) };
+        let r = if last { chat_retry(c, messages) } else { chat_once(c, messages) };
         match r {
             Ok(t) => return Ok(t),
             Err(e) => errors.push(format!("{} : {e}", crate::short_host(&c.url))),
@@ -221,10 +228,19 @@ pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key.trim()));
     }
     let resp = req.send_json(json!({ "model": cfg.model, "messages": messages })).map_err(|e| match e {
-        ureq::Error::Status(code, r) => format!("HTTP {code} : {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()),
+        ureq::Error::Status(code, r) => {
+            let header = r.header("retry-after").and_then(crate::quota::parse_duration);
+            let text = format!("HTTP {code} : {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>());
+            if code == 429 || code == 402 {
+                // Retient la limite : la bascule sautera ce service tant qu'elle dure.
+                crate::quota::record_limit(&cfg.url, header.unwrap_or_else(|| retry_after(&text)));
+            }
+            text
+        }
         // Une adresse perso peut contenir une clé (?key=…) : on ne la recopie pas dans le journal.
         e => e.to_string().replace(&cfg.url, crate::short_host(&cfg.url)),
     })?;
+    crate::quota::record_ok(&cfg.url, |n| resp.header(n).map(str::to_string));
     let v: Value = resp.into_json().map_err(|e| e.to_string())?;
     v["choices"][0]["message"]["content"]
         .as_str()
