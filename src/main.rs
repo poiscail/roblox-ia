@@ -3,6 +3,7 @@
 
 mod ai;
 mod docs;
+mod gameplan;
 mod mcp;
 mod modeles3d;
 mod projects;
@@ -66,6 +67,8 @@ pub enum Msg {
     Chat(usize, String, ai::Turn),
     /// Place ouverte dans Studio (relue toutes les 10 s), ou pourquoi Studio est injoignable.
     Place(Result<serde_json::Value, String>),
+    /// Fiche de jeu écrite par le chef (plan pas encore validé).
+    PlanSheet(usize, String, Result<String, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -265,6 +268,17 @@ impl App {
                 if !turn.decision.is_empty() {
                     p.add_decision(&turn.decision);
                     p.add_chat("chef", "", &format!("Décision retenue : {}", turn.decision));
+                }
+            }
+            Msg::PlanSheet(i, name, r) => {
+                self.agents_busy = false;
+                let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) else { return };
+                match r {
+                    Ok(sheet) => {
+                        p.plan = sheet;
+                        p.add_chat("chef", "", "Voici la fiche de jeu, plus bas. Modifie-la ou demande-moi des changements, puis clique « Valider le plan » pour que les agents construisent.");
+                    }
+                    Err(e) => p.add_chat("chef", "", &format!("Je n'ai pas pu écrire le plan : {e}")),
                 }
             }
             Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
@@ -549,6 +563,17 @@ impl App {
         if text.is_empty() {
             return;
         }
+        // Plan pas encore validé : le message sert à écrire la fiche de jeu, rien n'est construit.
+        if !p.plan_ok() {
+            p.add_chat("user", "", &text);
+            self.chat_input.clear();
+            self.agents_busy = true;
+            let (name, plan, cfg, tx) = (p.name.clone(), p.plan.clone(), self.saved.ai.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::PlanSheet(i, name, gameplan::write(&cfg, &plan, &text)));
+            });
+            return;
+        }
         // Contexte pris avant d'ajouter le message (il est envoyé à part).
         let context = p.context();
         let (name, old_tree) = (p.name.clone(), p.place_tree.clone());
@@ -593,7 +618,7 @@ impl App {
         ui.add_space(8.0);
         let busy = self.agents_busy;
         let tree_busy = self.tree_busy;
-        let (mut send, mut refresh) = (false, false);
+        let (mut send, mut refresh, mut skeleton) = (false, false, false);
         let Some(p) = self.saved.projects.get_mut(self.saved.current) else { return };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Chat
@@ -630,10 +655,39 @@ impl App {
                 });
             });
             ui.add_space(12.0);
-            // Plan
+            // Plan de jeu : validé avant toute construction.
             card(ui, |ui| {
-                ui.label(RichText::new("Plan du jeu").strong());
-                ui.add(egui::TextEdit::multiline(&mut p.plan).desired_rows(4).desired_width(f32::INFINITY).hint_text("Genre, objectif, niveaux, boutique…"));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Plan de jeu").strong());
+                    if p.plan_ok() {
+                        ui.label(RichText::new("✔ validé").color(GREEN));
+                    } else {
+                        ui.label(RichText::new("à valider avant de construire").color(YELLOW));
+                    }
+                });
+                // Un modèle ne remplace qu'un plan vide ou un autre modèle pas modifié.
+                let replaceable = p.plan.trim().is_empty() || gameplan::TEMPLATES.iter().any(|t| t.plan == p.plan);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Partir d'un modèle :").color(MUTED));
+                    for t in &gameplan::TEMPLATES {
+                        if ui.add_enabled(!busy && replaceable, egui::Button::new(t.name)).clicked() {
+                            (p.plan, p.template) = (t.plan.into(), t.name.into());
+                        }
+                    }
+                    ui.label(RichText::new("ou décris ton idée au chef dans le chat.").color(MUTED).small());
+                });
+                ui.add_enabled(!busy, egui::TextEdit::multiline(&mut p.plan).desired_rows(6).desired_width(f32::INFINITY).hint_text("Genre, boucle de jeu, écrans, objets, règles…"));
+                ui.horizontal(|ui| {
+                    if !busy && !p.plan_ok() && !p.plan.trim().is_empty() && primary_button(ui, "Valider le plan").clicked() {
+                        p.plan_validated = p.plan.clone();
+                        p.add_chat("chef", "", "Plan validé. Dis-moi quoi construire en premier.");
+                    }
+                    if let Some(t) = gameplan::template(&p.template).filter(|_| p.plan_ok() && !busy) {
+                        if secondary_button(ui, &format!("Poser le squelette {} dans Studio", t.name)).clicked() {
+                            skeleton = true;
+                        }
+                    }
+                });
             });
             ui.add_space(12.0);
             // Arbre de la place
@@ -721,6 +775,34 @@ impl App {
         if refresh {
             self.refresh_tree();
         }
+        if skeleton {
+            self.place_skeleton();
+        }
+    }
+
+    /// Pose dans Studio le décor et le script du modèle de départ du jeu actif.
+    fn place_skeleton(&mut self) {
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get(i) else { return };
+        let Some(t) = gameplan::template(&p.template) else { return };
+        self.agents_busy = true;
+        self.run_project = i;
+        let (name, tx) = (p.name.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let mcp = if mcp::bat_path().is_some() { connect_studio(&tx) } else { None };
+            let code = t.luau();
+            let mut w = projects::Work { agent: "Modèle de départ".into(), task: format!("squelette {}", t.name), code: code.clone(), date: projects::now(), ..Default::default() };
+            match mcp.as_ref().map_or(Err("Studio n'est pas connecté".into()), |m| m.run_luau(&code)) {
+                Ok(out) => {
+                    (w.summary, w.applied) = (out, true);
+                    // Décor (Map) et règles (Scripts) sont posés.
+                    let _ = tx.send(Msg::StepDone(0));
+                    let _ = tx.send(Msg::StepDone(2));
+                }
+                Err(e) => w.summary = e,
+            }
+            let _ = tx.send(Msg::Chat(i, name, ai::Turn { reply: String::new(), decision: String::new(), works: vec![w] }));
+        });
     }
 
     fn page_catalog(&mut self, ui: &mut egui::Ui) {
