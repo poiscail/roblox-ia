@@ -5,8 +5,9 @@ edition = "2021"
 description = "Appli de bureau qui pilote Roblox Studio avec des agents IA gratuits"
 
 [dependencies]
+base64 = "0.22"
 eframe = "0.29"
-egui_extras = { version = "0.29", features = ["http", "image"] }
+egui_extras = { version = "0.29", features = ["file", "http", "image"] }
 egui_plot = "0.29"
 full_moon = { version = "3.1.0", features = ["luau"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

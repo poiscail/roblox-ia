@@ -15,6 +15,7 @@ Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPD
 
 - le **plan** du jeu (texte libre, modifiable) ;
 - l'**arbre de la place** lu dans Studio (bouton « Rafraîchir depuis Studio », relu aussi à chaque message) ;
+- les **images de référence** : glisse la capture d'un jeu que tu aimes dans la fenêtre, une IA qui voit les images (Gemini, Groq ou OpenRouter, clé gratuite) en tire le style (couleurs, matériaux, ambiance, interface). Ce style, modifiable, est donné au chef et aux agents à chaque demande. Copies réduites dans `%APPDATA%\RobloxIA\references` ;
 - les **décisions** (ajout/suppression à la main, ou proposées par le chef) ;
 - le **travail des agents** (tâche, résumé, code Luau, appliqué ou erreur), rangé par agent ;
 - le **chat** avec le chef.
@@ -60,6 +61,7 @@ Page « Traduction » : choisis les langues (codes Roblox, ex. `en, es, pt, de`)
 
 - `src/main.rs` : la fenêtre (egui) et ses pages ; `src/theme.rs` : le thème violet/noir/bleu.
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
+- `src/references.rs` : images de référence (style tiré par une IA qui voit).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
 - `src/traduction.rs` : agent Traduction (LocalizationTable + description).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
