@@ -4,6 +4,7 @@
 mod ai;
 mod bridge;
 mod docs;
+mod evenements;
 mod mcp;
 mod modeles3d;
 mod projects;
@@ -67,6 +68,8 @@ pub enum Msg {
     Tree(usize, String, Result<String, String>),
     /// Fin d'un tour de chat de la page Projet.
     Chat(usize, String, ai::Turn),
+    /// (position du projet, son nom, travail de l'agent Événements).
+    Event(usize, String, projects::Work),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -74,6 +77,7 @@ enum Page {
     Project,
     Agents,
     Models,
+    Events,
     Build,
     Code,
     Catalog,
@@ -124,6 +128,11 @@ struct App {
     model: Option<modeles3d::Model>,
     model_tex: Option<egui::TextureHandle>,
     model_busy: bool,
+    // Événements
+    event_pick: Option<usize>,
+    event_extra: String,
+    event_busy: bool,
+    event_last: Option<projects::Work>,
     // Projet
     chat_input: String,
     new_decision: String,
@@ -182,6 +191,10 @@ impl App {
             model: None,
             model_tex: None,
             model_busy: false,
+            event_pick: None,
+            event_extra: String::new(),
+            event_busy: false,
+            event_last: None,
             chat_input: String::new(),
             new_decision: String::new(),
             tree_busy: false,
@@ -238,6 +251,14 @@ impl App {
                     }
                     Err(e) => self.log.push((false, format!("Agent Modèles 3D : {e}"))),
                 }
+            }
+            Msg::Event(i, name, work) => {
+                self.event_busy = false;
+                self.log.push((work.applied, format!("Événements : {}", work.summary)));
+                if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                    p.add_work(work.clone());
+                }
+                self.event_last = Some(work);
             }
             Msg::Sculta(r) => {
                 self.model_busy = false;
@@ -408,6 +429,7 @@ impl App {
             (Page::Project, "📁", "Projet"),
             (Page::Agents, "🤖", "Agents IA"),
             (Page::Models, "◆", "Modèles 3D"),
+            (Page::Events, "🎉", "Événements"),
             (Page::Catalog, "🛒", "Catalogue"),
             (Page::Games, "📊", "Mes jeux"),
             (Page::Build, "⬛", "Construire"),
@@ -1078,6 +1100,71 @@ impl App {
         });
     }
 
+    fn page_events(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Événements", "Une mise à jour saisonnière qui s'allume toute seule pendant ses dates, pour faire revenir les joueurs.");
+        let today = evenements::today();
+        let list = evenements::upcoming(today);
+        let pick = *self.event_pick.get_or_insert(list[0].0);
+        card(ui, |ui| {
+            for &(i, start, end) in &list {
+                let ev = &evenements::EVENTS[i];
+                let when = if start <= today { "en cours".to_string() } else { format!("dans {} jours", start - today) };
+                ui.horizontal(|ui| {
+                    if ui.radio(pick == i, RichText::new(ev.name).strong()).clicked() {
+                        self.event_pick = Some(i);
+                    }
+                    ui.label(RichText::new(format!("{} → {} · {when}", evenements::fmt_day(start), evenements::fmt_day(end))).color(MUTED));
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("Idée de base : {}. Ajoute la tienne (facultatif) :", evenements::EVENTS[pick].idea)).color(MUTED));
+            ui.add(egui::TextEdit::singleline(&mut self.event_extra).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled_ui(!self.event_busy, |ui| primary_button(ui, "Préparer l'événement")).inner.clicked() {
+                    self.start_event(pick);
+                }
+                if self.event_busy {
+                    ui.spinner();
+                }
+            });
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(RichText::new("Comment ça marche").strong());
+            ui.label(RichText::new("L'IA crée le décor et l'activité dans un dossier rangé dans ServerStorage. Le script du même nom dans ServerScriptService le met dans Workspace seulement pendant les dates (heure UTC). Pour tester hors dates, coche l'attribut « Forcer » de ce script.").color(MUTED));
+            ui.hyperlink_to("Annoncer l'événement aux joueurs (Événements du Creator Hub)", "https://create.roblox.com/docs/production/promotion/events-platform");
+        });
+        let Some(w) = &self.event_last else { return };
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(RichText::new(&w.task).strong());
+            ui.label(RichText::new(&w.summary).color(if w.applied { GREEN } else { RED }));
+            egui::CollapsingHeader::new("Voir le code Luau").show(ui, |ui| {
+                ui.label(RichText::new(&w.code).monospace().small());
+            });
+        });
+    }
+
+    fn start_event(&mut self, i: usize) {
+        if self.bridge.studio_connected().is_none() && mcp::bat_path().is_none() {
+            self.log.push((false, "Événements : connecte d'abord Studio (serveur MCP activé, ou plugin installé + place ouverte).".into()));
+            self.page = Page::Log;
+            return;
+        }
+        self.event_busy = true;
+        let (pi, name, context) = match self.saved.projects.get(self.saved.current) {
+            Some(p) => (self.saved.current, p.name.clone(), p.context()),
+            None => (usize::MAX, String::new(), String::new()),
+        };
+        let (cfg, extra, bridge, tx) = (self.saved.ai.clone(), self.event_extra.clone(), self.bridge.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let mcp = connect_studio(&tx);
+            let work = evenements::prepare(cfg, i, extra, context, bridge, mcp, tx.clone());
+            let _ = tx.send(Msg::Event(pi, name, work));
+        });
+    }
+
     fn page_build(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Construire", "Crée une pièce dans la place ouverte.");
         card(ui, |ui| {
@@ -1330,6 +1417,7 @@ impl eframe::App for App {
                     Page::Project => self.page_project(ui),
                     Page::Agents => self.page_agents(ui),
                     Page::Models => self.page_models(ui),
+                    Page::Events => self.page_events(ui),
                     Page::Build => self.page_build(ui),
                     Page::Code => self.page_code(ui),
                     Page::Catalog => self.page_catalog(ui),

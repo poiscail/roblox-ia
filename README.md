@@ -45,12 +45,22 @@ Page « Modèles 3D » : décris un objet, l'IA écrit le modèle en langage Scu
 - Le bouton « Installer Sculta » lance l'installeur officiel (dans `%LOCALAPPDATA%\sculta\bin`).
 - Sculta est sous licence GPL-3 : l'appli l'appelle comme programme externe, son code n'est pas copié ici.
 
+## Événements saisonniers
+
+Page « Événements » : choisis Nouvel An, Saint-Valentin, Pâques, Été, Halloween ou Noël (le prochain est présélectionné), ajoute une idée si tu veux, puis « Préparer l'événement ».
+
+- L'IA crée le décor et une petite activité (objets à ramasser…) dans un dossier `Evenement_<Nom>_IA`, avec 3 essais si Studio renvoie une erreur.
+- L'appli range ce dossier dans ServerStorage et pose un script du même nom dans ServerScriptService : il copie le dossier dans Workspace seulement pendant les dates (heure UTC), puis l'enlève.
+- Pour tester hors dates : coche l'attribut « Forcer » du script.
+- Le travail s'ajoute à la mémoire du jeu ouvert sur la page Projet.
+
 ## Comment ça marche
 
 - `src/bridge.rs` : petit serveur local sur 127.0.0.1:34872. Le plugin lit les ordres (`GET /poll`) et renvoie les résultats (`POST /result`).
 - `src/main.rs` : la fenêtre (egui) et ses pages ; `src/theme.rs` : le thème violet/noir/bleu.
 - `src/ai.rs` : les agents (chef, map, interface, scripts) et l'appel à l'IA (format OpenAI).
 - `src/modeles3d.rs` : agent Modèles 3D (appelle Sculta).
+- `src/evenements.rs` : agent Événements (calendrier, script qui allume l'événement aux bonnes dates).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.
 - `src/docs.rs` : extraits de la doc officielle Roblox pour les agents.

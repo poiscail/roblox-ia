@@ -133,7 +133,7 @@ pub const AGENTS: [Agent; 3] = [
     },
 ];
 
-const RULES: &str = "Règles : réponds UNIQUEMENT avec un bloc ```lua contenant du Luau. \
+pub const RULES: &str = "Règles : réponds UNIQUEMENT avec un bloc ```lua contenant du Luau. \
     Ce code est exécuté UNE fois dans Roblox Studio, en mode édition, depuis un plugin (loadstring). \
     Il doit créer directement les objets (Instance.new, game:GetService). \
     Pas de wait ni de boucle infinie au niveau supérieur (c'est permis dans le Source des scripts créés). \
