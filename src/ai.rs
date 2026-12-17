@@ -189,6 +189,28 @@ pub const AGENTS: [Agent; 8] = [
                  Crée chaque script avec Instance.new puis remplis sa propriété Source \
                  avec le code Luau du jeu. Nomme-les avec le suffixe « _IA » et remplace ceux qui existent déjà.",
     },
+    // Outils intégrés de Roblox réutilisés : rig via HumanoidDescription, Dialog/DialogChoice (bulle de dialogue), PathfindingService.
+    Agent {
+        name: "PNJ",
+        key: "pnj",
+        role: "Personnages, dialogues, quêtes",
+        step: 2,
+        classes: &["Players", "HumanoidDescription", "Humanoid", "Dialog", "DialogChoice", "PathfindingService", "Script"],
+        prompt: "Tu es l'agent PNJ. Tu crées des personnages non joueurs dans un Folder « PNJ_IA » dans Workspace \
+                 (remplace-le s'il existe). Chaque PNJ : local d = Instance.new(\"HumanoidDescription\") (couleurs, vêtements) ; \
+                 local pnj = game:GetService(\"Players\"):CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R15) ; \
+                 pnj.Name = son nom ; pnj:PivotTo(CFrame) près du décor de Map_IA ; attribut « Comportement » = \
+                 \"immobile\", \"patrouille\" ou \"suivre\". Dialogues : un Dialog dans la tête (InitialPrompt) avec des \
+                 DialogChoice (UserDialog, ResponseDialog), imbriqués pour une conversation. Patrouille : un Folder « Points » \
+                 dans le PNJ avec des Part ancrées, invisibles, sans collision. \
+                 Un seul Script « PNJ_IA » dans ServerScriptService (remplace-le s'il existe) fait vivre tous les PNJ : \
+                 patrouille = PathfindingService:CreatePath puis Humanoid:MoveTo point par point (MoveToFinished, \
+                 repli sur MoveTo direct si le chemin échoue) ; suivre = joueur le plus proche à moins de 40 studs, \
+                 s'arrête à 5 studs ; une boucle par PNJ dans task.spawn avec task.wait(0.5). \
+                 Quêtes : un DialogChoice dont le nom commence par « Quete_ » ; Dialog.DialogChoiceSelected (côté serveur) \
+                 donne la récompense dans les leaderstats (réutilise ceux de l'agent Données, ne les recrée pas), \
+                 une seule fois par joueur (attribut sur le joueur).",
+    },
     Agent {
         name: "Interface",
         key: "ui",
@@ -743,7 +765,7 @@ mod tests {
     #[test]
     fn plan_is_parsed() {
         let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"multijoueur\": \"2 équipes\", \"scripts\": \"des pièces\"} ok").unwrap();
-        assert_eq!(p, vec!["", "une île", "", "", "2 équipes", "des pièces", "", ""]);
+        assert_eq!(p, vec!["", "une île", "", "", "2 équipes", "des pièces", "", "", ""]);
         assert!(parse_plan("pas de json").is_err());
     }
 
