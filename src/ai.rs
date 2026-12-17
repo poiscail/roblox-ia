@@ -37,6 +37,8 @@ pub struct Preset {
     pub model: &'static str,
     pub help: &'static str,
     pub needs_key: bool,
+    /// Où obtenir la clé (ou le logiciel) gratuitement.
+    pub key_url: &'static str,
 }
 
 impl Preset {
@@ -49,9 +51,11 @@ pub const PRESETS: [Preset; 6] = [
     Preset {
         name: "Pollinations",
         url: "https://text.pollinations.ai/openai",
-        model: "openai",
+        // Modèle gratuit sans clé ; s'il disparaît, on lit la liste à jour (voir pollinations_model).
+        model: "openai-fast",
         help: "Gratuit, sans clé ni compte, mais limité à 1 réponse toutes les 45 s (les agents prennent ~4 min).",
         needs_key: false,
+        key_url: "https://enter.pollinations.ai",
     },
     Preset {
         name: "Groq",
@@ -59,6 +63,7 @@ pub const PRESETS: [Preset; 6] = [
         model: "llama-3.3-70b-versatile",
         help: "Clé gratuite sur console.groq.com. Très rapide.",
         needs_key: true,
+        key_url: "https://console.groq.com/keys",
     },
     Preset {
         name: "Gemini",
@@ -66,6 +71,7 @@ pub const PRESETS: [Preset; 6] = [
         model: "gemini-2.5-flash",
         help: "Clé gratuite sur aistudio.google.com.",
         needs_key: true,
+        key_url: "https://aistudio.google.com/apikey",
     },
     Preset {
         name: "OpenRouter",
@@ -73,6 +79,7 @@ pub const PRESETS: [Preset; 6] = [
         model: "google/gemma-4-31b-it:free",
         help: "Clé gratuite sur openrouter.ai, modèles « :free » (20 req/min, 50 par jour).",
         needs_key: true,
+        key_url: "https://openrouter.ai/keys",
     },
     Preset {
         name: "Cerebras",
@@ -80,6 +87,7 @@ pub const PRESETS: [Preset; 6] = [
         model: "qwen-3.8-27b",
         help: "Essai gratuit de 5 $ sur cloud.cerebras.ai (30 jours, carte demandée). Très rapide.",
         needs_key: true,
+        key_url: "https://cloud.cerebras.ai",
     },
     Preset {
         name: "Ollama",
@@ -87,6 +95,7 @@ pub const PRESETS: [Preset; 6] = [
         model: "qwen2.5-coder",
         help: "100 % local et gratuit : installe Ollama puis `ollama pull qwen2.5-coder`.",
         needs_key: false,
+        key_url: "https://ollama.com/download",
     },
 ];
 
@@ -461,7 +470,40 @@ fn retry_after(err: &str) -> u64 {
         .min(90)
 }
 
+/// Un appel, avec des erreurs lisibles (clé manquante ou refusée, Ollama éteint)
+/// et, pour Pollinations, un nouveau modèle gratuit si l'ancien n'existe plus.
 pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
+    let preset = PRESETS.iter().find(|p| p.url == cfg.url);
+    if let Some(p) = preset.filter(|p| p.needs_key && cfg.key.trim().is_empty()) {
+        return Err(format!("clé manquante : colle ta clé gratuite {} dans Réglages (à créer sur {})", p.name, p.key_url));
+    }
+    match chat_raw(cfg, messages) {
+        Err(e) if cfg.url.contains("pollinations") && e.contains("Invalid model") => {
+            let model = pollinations_model().ok_or(e)?;
+            chat_raw(&AiConfig { model, ..cfg.clone() }, messages)
+        }
+        Err(e) => Err(match preset {
+            Some(p) if p.needs_key && (e.starts_with("HTTP 401") || e.starts_with("HTTP 403") || e.contains("Authorization")) => {
+                format!("clé {} refusée : vérifie-la dans Réglages (nouvelle clé gratuite sur {})", p.name, p.key_url)
+            }
+            Some(p) if p.name == "Ollama" && !e.starts_with("HTTP") => {
+                format!("Ollama n'est pas lancé sur ce PC : installe-le ({}) puis ouvre-le, ou choisis une autre IA", p.key_url)
+            }
+            _ => e,
+        }),
+        ok => ok,
+    }
+}
+
+/// Premier modèle gratuit (sans clé) de la liste à jour de Pollinations.
+fn pollinations_model() -> Option<String> {
+    let v: Value = ureq::get("https://text.pollinations.ai/models").timeout(Duration::from_secs(20)).call().ok()?.into_json().ok()?;
+    let list = v.as_array()?;
+    let free = list.iter().find(|m| m["tier"] == "anonymous").or(list.first())?;
+    free["name"].as_str().map(str::to_string)
+}
+
+fn chat_raw(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let mut req = ureq::post(&cfg.url).timeout(Duration::from_secs(240));
     if !cfg.key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key.trim()));

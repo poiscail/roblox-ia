@@ -1724,6 +1724,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(RichText::new(p.name).strong().color(if used { VIOLET } else { TEXT }));
                             ui.label(RichText::new(p.help).color(MUTED).small());
+                            ui.hyperlink_to(RichText::new(if p.needs_key { "Obtenir la clé gratuite" } else { "Site" }).small(), p.key_url);
                         });
                         if p.needs_key {
                             let key = self.saved.ai.keys.entry(p.name.to_string()).or_default();
