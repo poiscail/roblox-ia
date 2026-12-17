@@ -208,6 +208,8 @@ pub enum Event {
     /// (nom du jeu, chemin du PNG)
     Icon(String, Result<PathBuf, String>),
     Description(String, Result<String, String>),
+    /// Images et vidéo de l'agent Thumbnails.
+    Shots(Result<crate::thumbnails::Shots, String>),
 }
 
 #[derive(Default)]
@@ -219,6 +221,9 @@ pub struct State {
     seed: u32,
     /// Icône affichée : (chemin, texture).
     tex: Option<(PathBuf, egui::TextureHandle)>,
+    shots_busy: bool,
+    shots: Option<Result<crate::thumbnails::Shots, String>>,
+    shots_tex: Vec<egui::TextureHandle>,
 }
 
 impl crate::App {
@@ -240,6 +245,14 @@ impl crate::App {
                     }
                     Err(e) => self.log.push((false, format!("Icône IA : {e}"))),
                 }
+            }
+            Event::Shots(r) => {
+                self.publish.shots_busy = false;
+                self.publish.shots_tex.clear();
+                if let Err(e) = &r {
+                    self.log.push((false, format!("Thumbnails : {e}")));
+                }
+                self.publish.shots = Some(r);
             }
             Event::Description(name, r) => {
                 self.publish.desc_busy = false;
@@ -316,6 +329,8 @@ impl crate::App {
             ui.add_space(8.0);
             self.icon_card(ui, i);
             ui.add_space(8.0);
+            self.shots_card(ui, i);
+            ui.add_space(8.0);
             self.description_card(ui, i);
         });
         if check {
@@ -362,6 +377,55 @@ impl crate::App {
             std::thread::spawn(move || {
                 let r = make_icon(&prompt, seed, &out).map(|_| out);
                 let _ = tx.send(Msg::Publish(Event::Icon(name, r)));
+            });
+        }
+    }
+
+    fn shots_card(&mut self, ui: &mut egui::Ui, i: usize) {
+        let Some(name) = self.saved.projects.get(i).map(|p| p.name.clone()) else { return };
+        let dir = crate::thumbnails::dir_for(&name);
+        let mut make = false;
+        card(ui, |ui| {
+            ui.label(RichText::new("Images et vidéo du jeu").strong().size(16.0));
+            ui.label(RichText::new("L'agent Thumbnails place la caméra de Studio autour de Map_IA, fait 4 images 1920×1080 pour la page du jeu, puis une vidéo qui tourne autour de la map (si ffmpeg est installé). Laisse la fenêtre de Studio visible.").color(MUTED).small());
+            ui.add_space(6.0);
+            if let Some(Ok(shots)) = &self.publish.shots {
+                if self.publish.shots_tex.is_empty() {
+                    self.publish.shots_tex = shots.images.iter().filter_map(|p| crate::load_png(ui.ctx(), p)).collect();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for t in &self.publish.shots_tex {
+                        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(192.0, 108.0)).rounding(8.0));
+                    }
+                });
+                match &shots.trailer {
+                    Ok(v) => ui.label(RichText::new(format!("Vidéo : {}", v.display())).color(GREEN).small()),
+                    Err(e) => ui.label(RichText::new(format!("Pas de vidéo : {e}")).color(YELLOW).small()),
+                };
+            }
+            if let Some(Err(e)) = &self.publish.shots {
+                ui.label(RichText::new(e).color(RED).small());
+            }
+            ui.horizontal(|ui| {
+                let label = if self.publish.shots_busy { "Captures…" } else { "Faire les images" };
+                if ui.add_enabled(!self.publish.shots_busy, egui::Button::new(label)).clicked() {
+                    make = true;
+                }
+                if dir.exists() && ui.small_button("Ouvrir le dossier").clicked() {
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                }
+                ui.hyperlink_to("Envoyer sur Roblox (Creator Hub)", "https://create.roblox.com/dashboard/creations");
+            });
+        });
+        if make {
+            self.publish.shots_busy = true;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let r = match crate::connect_studio(&tx) {
+                    Some(mcp) => crate::thumbnails::run(&mcp, &dir, &tx),
+                    None => Err("Studio injoignable : ouvre ta place dans Studio".into()),
+                };
+                let _ = tx.send(Msg::Publish(Event::Shots(r)));
             });
         }
     }
