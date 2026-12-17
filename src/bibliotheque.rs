@@ -57,7 +57,7 @@ return #items .. " objet(s) ajouté(s) dans " .. parent.Name"#
 }
 
 /// Lit la réponse de SAVE_LUAU, même entourée d'autre texte (le MCP peut en ajouter).
-fn parse(out: &str) -> Result<(String, String, Vec<u8>), String> {
+pub(crate) fn parse(out: &str) -> Result<(String, String, Vec<u8>), String> {
     let start = out.find("RBXM|").ok_or_else(|| format!("réponse inattendue de Studio : {}", out.chars().take(200).collect::<String>()))?;
     let mut f = out[start + 5..].splitn(4, '|');
     let (kind, service, b64) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
