@@ -780,10 +780,12 @@ impl App {
                 ui.checkbox(&mut self.plan_first, "Voir le plan avant de construire");
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("IA : {} ({}). À changer dans Réglages.", self.saved.ai.model, short_host(&self.saved.ai.url))).color(MUTED).small());
-                quota_gauge(ui, &self.saved.ai.url);
+                let first = ai::candidates(&self.saved.ai).into_iter().next().unwrap_or_else(|| self.saved.ai.clone());
+                let how = if self.saved.ai.manual { "choisie dans Réglages" } else { "choisie toute seule, la meilleure qui a une clé" };
+                ui.label(RichText::new(format!("IA : {} ({how}).", short_host(&first.url))).color(MUTED).small());
+                quota_gauge(ui, &first.url);
             });
-            if self.saved.ai.url.contains("pollinations") {
+            if first_is_pollinations(&self.saved.ai) {
                 ui.label(RichText::new("L'IA gratuite sans clé ne répond qu'une fois toutes les 45 s : compte ~4 min. Une clé Groq ou Gemini gratuite va bien plus vite.").color(MUTED).small());
             }
         });
@@ -1718,9 +1720,16 @@ impl App {
             });
             ui.add_space(12.0);
             card(ui, |ui| {
+                ui.checkbox(&mut self.saved.ai.manual, "Choisir l'IA moi-même");
+                ui.label(RichText::new(if self.saved.ai.manual {
+                    "Clique « Utiliser » sur l'IA voulue. Si elle échoue, l'appli bascule sur les autres qui ont une clé."
+                } else {
+                    "Automatique : l'appli prend la meilleure IA qui a une clé (Gemini, puis Groq, Cerebras, OpenRouter, Ollama s'il tourne, Pollinations), avec le modèle à jour, et bascule toute seule si elle échoue. Colle juste tes clés gratuites."
+                }).color(MUTED).small());
+                ui.add_space(8.0);
                 egui::Grid::new("presets").num_columns(5).spacing([14.0, 10.0]).show(ui, |ui| {
                     for p in &ai::PRESETS {
-                        let used = self.saved.ai.url == p.url;
+                        let used = self.saved.ai.manual && self.saved.ai.url == p.url;
                         ui.vertical(|ui| {
                             ui.label(RichText::new(p.name).strong().color(if used { VIOLET } else { TEXT }));
                             ui.label(RichText::new(p.help).color(MUTED).small());
@@ -1736,7 +1745,7 @@ impl App {
                             ui.label(RichText::new("utilisée").color(VIOLET).small());
                         } else if secondary_button(ui, "Utiliser").clicked() {
                             let keys = std::mem::take(&mut self.saved.ai.keys);
-                            self.saved.ai = ai::AiConfig { keys, ..p.config() };
+                            self.saved.ai = ai::AiConfig { keys, manual: true, ..p.config() };
                         }
                         if ui.small_button("Tester").clicked() {
                             let key = self.saved.ai.keys.get(p.name).cloned().unwrap_or_default();
@@ -1763,7 +1772,7 @@ impl App {
             });
             ui.add_space(12.0);
             card(ui, |ui| {
-                ui.label(RichText::new("IA personnalisée (toute adresse au format OpenAI)").strong());
+                ui.label(RichText::new("IA personnalisée (toute adresse au format OpenAI, utilisée en premier)").strong());
                 egui::Grid::new("ai").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                     ui.label(RichText::new("Adresse").color(MUTED));
                     ui.add(egui::TextEdit::singleline(&mut self.saved.ai.url).desired_width(520.0));
@@ -2628,6 +2637,10 @@ fn quota_gauge(ui: &mut egui::Ui, url: &str) {
         // Le décompte doit bouger même sans autre événement.
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     }
+}
+
+fn first_is_pollinations(cfg: &ai::AiConfig) -> bool {
+    ai::candidates(cfg).first().is_some_and(|c| c.url.contains("pollinations"))
 }
 
 pub fn short_host(url: &str) -> &str {
