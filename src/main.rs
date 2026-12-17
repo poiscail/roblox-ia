@@ -17,6 +17,7 @@ mod references;
 mod retours;
 mod quota;
 mod roblox;
+mod rojo;
 mod testeur;
 mod sauvegarde;
 mod theme;
@@ -1672,6 +1673,29 @@ impl App {
             if !studio {
                 ui.label(RichText::new("Studio n'est pas connecté.").color(YELLOW).small());
             }
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label("Tout le jeu en fichiers Rojo (scripts en .luau, le reste en .rbxm), à garder sur GitHub.");
+            ui.add_space(6.0);
+            let game = self.saved.projects.get(self.saved.current).map(|p| p.name.clone()).unwrap_or_default();
+            ui.horizontal(|ui| {
+                if ui.add_enabled_ui(studio && !busy, |ui| primary_button(ui, "Exporter vers Rojo")).inner.clicked() {
+                    self.library_busy = true;
+                    let (game, tx) = (game.clone(), self.tx.clone());
+                    std::thread::spawn(move || {
+                        let r = connect_studio(&tx).ok_or("Studio n'est pas connecté".to_string()).and_then(|m| rojo::export(&m, &game));
+                        let _ = tx.send(Msg::Inserted(r));
+                    });
+                }
+                if secondary_button(ui, "Ouvrir le dossier").clicked() {
+                    if let Some(d) = rojo::dir(&game) {
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = std::process::Command::new("explorer").arg(d).spawn();
+                    }
+                }
+            });
+            ui.label(RichText::new("Il faut Rojo 7.7 ou plus. Le terrain et les réglages des services ne sont pas exportés.").color(MUTED).small());
         });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
