@@ -87,6 +87,17 @@ Page « Événements » : choisis Nouvel An, Saint-Valentin, Pâques, Été, Hal
 - `src/publier.rs` : page Publier, icône et description IA, historique des stats et alertes.
 - `src/projects.rs` : jeux suivis et réglages, sauvés dans `%APPDATA%\RobloxIA\donnees.json`.
 
+## Lot 8 : terrain, lumière, tutoriel, historique, sécurité, performance, tableau de bord, installateur
+
+- **Agents Terrain, Lumière et Tutoriel** (dans `ai::AGENTS`, 12 agents) : Terrain sculpte relief, eau et grottes avec l'API Terrain de Studio (FillBall, FillBlock, Air pour creuser) ; Lumière règle Lighting, Atmosphere, Sky, Clouds et un script jour/nuit `JourNuit_IA` ; Tutoriel crée l'accueil des nouveaux joueurs (`Tutoriel_IA` : bulles, flèches Beam, fini une seule fois grâce au DataStore `Tutoriel_v1`).
+- **Historique** (page) : frise des versions du jeu actuel (une par travail d'agent, plus les versions enregistrées à la main), ce qui a changé, et « Revenir ici ». Un retour enregistre d'abord la version actuelle. La place garde les 10 dernières copies (`sauvegarde::MAX`).
+- **Sécurité et perf** (page) : `src/securite.rs` lit tous les scripts par MCP et cherche RemoteEvent non vérifiés, montants venant du client, leaderstats changés côté client, backdoors (`require(id)`, `loadstring`, `getfenv`), puis « Corriger avec l'IA » réécrit les scripts fautifs. `src/performance.rs` compte pièces, scripts, lumières, effets et mémoire, donne des conseils et « Alléger la map » (StreamingEnabled, petites ombres, RenderFidelity auto, décor ancré). Les deux copient la place avant : annulable dans Historique.
+- **Tableau de bord** (page) : tous les jeux, leur avancement, visites, joueurs, favoris, ce qui reste à faire et le dernier travail.
+
+## Installateur Windows
+
+Pour obtenir `Brickmind-Setup.exe`, pousse un tag `v*` (ex. `git tag v0.1.0 && git push origin v0.1.0`) ou lance le workflow « Installateur Windows » à la main dans l'onglet Actions : le .exe est dans les artefacts, et joint à la release GitHub pour un tag. En local : `cargo build --release`, puis ouvre `installer\brickmind.iss` dans [Inno Setup](https://jrsoftware.org/isinfo.php) et compile (sortie dans `dist\`). L'installateur met Brickmind dans le menu Démarrer et installe Rojo et ffmpeg par winget (cases cochées par défaut) ; sans winget, il donne les liens pour les installer à la main.
+
 Tests : `cargo test` (et `cargo test -- --ignored` pour tester en vrai l'IA et les API Roblox)
 
 ## Graphe du code (graphify)

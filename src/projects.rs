@@ -48,6 +48,21 @@ pub struct Project {
     pub retours: Vec<String>,
     /// Game Passes et Developer Products proposés par l'agent Monétisation.
     pub offers: Vec<crate::monetisation::Offer>,
+    /// Versions enregistrées à part des travaux d'agents (à la main, avant un retour, Sécurité, Performance).
+    pub versions: Vec<Version>,
+}
+
+/// Une version de la place : une sauvegarde (sauvegarde.rs) et ce qui l'a créée.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Version {
+    /// ID de la sauvegarde (13 chiffres, triable).
+    pub id: String,
+    pub date: String,
+    /// Ce qui a été fait juste après cette version.
+    pub label: String,
+    /// Ce qui a changé (résumé de Studio).
+    pub changes: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
@@ -132,6 +147,35 @@ impl Project {
         for w in self.work.iter_mut().filter(|w| !w.backup.is_empty() && w.backup.as_str() >= id) {
             w.undone = true;
         }
+    }
+
+    pub fn add_version(&mut self, id: &str, label: &str, changes: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.versions.push(Version { id: id.into(), date: now(), label: label.into(), changes: changes.into() });
+        let extra = self.versions.len().saturating_sub(MAX_WORK);
+        self.versions.drain(..extra);
+    }
+
+    /// Frise des versions, la plus récente d'abord : travaux d'agents et versions enregistrées à part.
+    /// `available` est faux pour celles que la place ne garde plus (seules les sauvegarde::MAX dernières restent).
+    pub fn timeline(&self) -> Vec<(Version, bool)> {
+        let mut all: Vec<Version> = self
+            .work
+            .iter()
+            .filter(|w| !w.backup.is_empty())
+            .map(|w| Version {
+                id: w.backup.clone(),
+                date: w.date.clone(),
+                label: format!("Avant l'agent {} : {}", w.agent, w.task),
+                changes: if w.undone { format!("(défait) {}", w.summary) } else { w.summary.clone() },
+            })
+            .chain(self.versions.iter().cloned())
+            .collect();
+        all.sort_by(|a, b| b.id.cmp(&a.id));
+        all.dedup_by(|a, b| a.id == b.id);
+        all.into_iter().enumerate().map(|(i, v)| (v, i < crate::sauvegarde::MAX)).collect()
     }
 
     pub fn add_decision(&mut self, text: &str) {
@@ -285,6 +329,19 @@ mod tests {
             p.add_chat("user", "", "x");
         }
         assert_eq!(p.chat.len(), MAX_CHAT);
+    }
+
+    #[test]
+    fn timeline_merges_work_and_versions() {
+        let mut p = Project::new("T");
+        p.add_work(Work { agent: "Map".into(), task: "île".into(), backup: "1000000000001".into(), ..Default::default() });
+        p.add_work(Work { agent: "UI".into(), ..Default::default() });
+        p.add_version("1000000000002", "Agent Sécurité", "2 scripts corrigés");
+        p.add_version("", "rien", "");
+        let t = p.timeline();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].0.label, "Agent Sécurité");
+        assert!(t[1].0.label.contains("Map") && t[1].1);
     }
 
     #[test]

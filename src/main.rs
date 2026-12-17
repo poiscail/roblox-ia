@@ -17,6 +17,8 @@ mod references;
 mod retours;
 mod quota;
 mod roblox;
+mod securite;
+mod performance;
 mod rojo;
 mod testeur;
 mod sauvegarde;
@@ -105,6 +107,14 @@ pub enum Msg {
     Inserted(Result<String, String>),
     /// Essai guidé : (étape essai::STEPS, résultat).
     Essai(usize, Result<String, String>),
+    /// (position du projet, son nom, version enregistrée) : page Historique.
+    Version(usize, String, projects::Version),
+    /// Scripts lus et failles trouvées par l'agent Sécurité.
+    Security(Result<(Vec<securite::Script>, Vec<securite::Issue>), String>),
+    /// Fin des corrections de l'agent Sécurité (journal de chaque script).
+    SecurityFixed(Vec<String>),
+    /// Mesure de l'agent Performance.
+    Perf(Result<performance::Mesure, String>),
 }
 
 /// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
@@ -122,6 +132,9 @@ enum Page {
     Code,
     Catalog,
     Games,
+    Dashboard,
+    History,
+    Check,
     Publish,
     Library,
     Settings,
@@ -198,6 +211,17 @@ struct App {
     /// Essai guidé (page Réglages) : résultat de chaque étape, None = pas encore faite.
     essai: [Option<Result<String, String>>; essai::STEPS.len()],
     essai_busy: bool,
+    // Historique
+    version_label: String,
+    /// Version dont le retour attend une confirmation.
+    confirm_version: Option<String>,
+    // Vérifier (Sécurité, Performance)
+    scripts: Vec<securite::Script>,
+    issues: Option<Result<Vec<securite::Issue>, String>>,
+    security_busy: bool,
+    security_log: Vec<String>,
+    perf: Option<Result<performance::Mesure, String>>,
+    perf_busy: bool,
 }
 
 impl App {
@@ -266,6 +290,14 @@ impl App {
             library_busy: false,
             essai: Default::default(),
             essai_busy: false,
+            version_label: String::new(),
+            confirm_version: None,
+            scripts: vec![],
+            issues: None,
+            security_busy: false,
+            security_log: vec![],
+            perf: None,
+            perf_busy: false,
         };
         app.refresh_all_stats();
         app
@@ -472,12 +504,38 @@ impl App {
                 self.agents_busy = false;
                 let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) else { return };
                 match r {
+                    // ID vide : version enregistrée sans retour en arrière (page Historique).
+                    Ok(out) if id.is_empty() => self.log.push((true, format!("Historique : {out}"))),
                     Ok(out) => {
                         p.mark_undone(&id);
                         p.add_chat("chef", "", &format!("Annulé : {out}. Les travaux faits depuis sont défaits aussi."));
                     }
                     Err(e) => p.add_chat("chef", "", &format!("Annulation impossible : {e}")),
                 }
+            }
+            Msg::Version(i, name, v) => {
+                if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                    p.add_version(&v.id, &v.label, &v.changes);
+                }
+            }
+            Msg::Security(r) => {
+                self.security_busy = false;
+                self.issues = Some(r.map(|(scripts, issues)| {
+                    self.scripts = scripts;
+                    issues
+                }));
+            }
+            Msg::SecurityFixed(log) => {
+                self.security_busy = false;
+                for l in &log {
+                    self.log.push((l.starts_with('✔'), format!("Agent Sécurité : {l}")));
+                }
+                self.security_log = log;
+                self.issues = None;
+            }
+            Msg::Perf(r) => {
+                self.perf_busy = false;
+                self.perf = Some(r);
             }
             Msg::Imported(Err(e)) => self.log.push((false, format!("Import des jeux : {e}"))),
             Msg::Imported(Ok(games)) => {
@@ -612,26 +670,32 @@ impl App {
         });
         ui.add_space(20.0);
 
-        for (page, icon, label) in [
-            (Page::Project, "📁", "Projet"),
-            (Page::Agents, "🤖", "Agents IA"),
-            (Page::Models, "◆", "Modèles 3D"),
-            (Page::Translate, "🌐", "Traduction"),
-            (Page::Events, "🎉", "Événements"),
-            (Page::Catalog, "🛒", "Catalogue"),
-            (Page::Games, "📊", "Mes jeux"),
-            (Page::Publish, "🚀", "Publier"),
-            (Page::Library, "📚", "Bibliothèque"),
-            (Page::Build, "⬛", "Construire"),
-            (Page::Code, "⌨", "Code Luau"),
-            (Page::Settings, "⚙", "Réglages"),
-            (Page::Log, "☰", "Journal"),
-        ] {
-            if nav_button(ui, self.page == page, icon, label).clicked() {
-                self.page = page;
+        // Le menu défile si la fenêtre est trop basse pour toutes les pages.
+        egui::ScrollArea::vertical().max_height((ui.available_height() - 150.0).max(120.0)).show(ui, |ui| {
+            for (page, icon, label) in [
+                (Page::Project, "📁", "Projet"),
+                (Page::Agents, "🤖", "Agents IA"),
+                (Page::Models, "◆", "Modèles 3D"),
+                (Page::Translate, "🌐", "Traduction"),
+                (Page::Events, "🎉", "Événements"),
+                (Page::Catalog, "🛒", "Catalogue"),
+                (Page::Dashboard, "🗂", "Tableau de bord"),
+                (Page::Games, "📊", "Mes jeux"),
+                (Page::History, "🕘", "Historique"),
+                (Page::Check, "🛡", "Sécurité et perf"),
+                (Page::Publish, "🚀", "Publier"),
+                (Page::Library, "📚", "Bibliothèque"),
+                (Page::Build, "⬛", "Construire"),
+                (Page::Code, "⌨", "Code Luau"),
+                (Page::Settings, "⚙", "Réglages"),
+                (Page::Log, "☰", "Journal"),
+            ] {
+                if nav_button(ui, self.page == page, icon, label).clicked() {
+                    self.page = page;
+                }
+                ui.add_space(4.0);
             }
-            ui.add_space(4.0);
-        }
+        });
 
         // Pousse la carte d'état en bas du menu.
         ui.add_space((ui.available_height() - 140.0).max(0.0));
@@ -1967,6 +2031,295 @@ impl App {
         });
     }
 
+    /// Tous les jeux sur une page : avancement, stats publiques et ce qui reste à faire.
+    fn page_dashboard(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Tableau de bord", "Tous tes jeux d'un coup d'œil : avancement, visites et ce qui reste à faire.");
+        ui.horizontal(|ui| {
+            if secondary_button(ui, "Actualiser les stats").clicked() {
+                self.refresh_all_stats();
+            }
+        });
+        let stats: Vec<Option<&GameStats>> = self.saved.projects.iter().map(|p| p.stats.as_ref().and_then(|r| r.as_ref().ok())).collect();
+        let sum = |f: fn(&GameStats) -> u64| stats.iter().flatten().map(|s| f(s)).sum::<u64>();
+        let built = self.saved.projects.iter().filter(|p| p.progress() >= 1.0).count();
+        ui.label(
+            RichText::new(format!(
+                "{} jeux · {} terminés · {} visites · {} joueurs en ce moment · {} favoris",
+                self.saved.projects.len(),
+                built,
+                fmt_num(sum(|s| s.visits)),
+                fmt_num(sum(|s| s.playing)),
+                fmt_num(sum(|s| s.favorites))
+            ))
+            .color(BLUE),
+        );
+        ui.add_space(8.0);
+        let mut open = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("dashboard").striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
+                for h in ["Jeu", "Avancement", "Visites", "En ligne", "Favoris", "Reste à faire", "Dernier travail", ""] {
+                    ui.label(RichText::new(h).strong().color(MUTED));
+                }
+                ui.end_row();
+                for (i, p) in self.saved.projects.iter().enumerate() {
+                    let name = if self.saved.current == i { format!("★ {}", p.name) } else { p.name.clone() };
+                    ui.label(RichText::new(name).strong());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::ProgressBar::new(p.progress()).desired_width(110.0).fill(VIOLET));
+                        ui.label(format!("{:.0} %", p.progress() * 100.0));
+                    });
+                    match stats[i] {
+                        Some(s) => {
+                            ui.label(fmt_num(s.visits));
+                            ui.label(fmt_num(s.playing));
+                            ui.label(fmt_num(s.favorites));
+                        }
+                        None => {
+                            let why = if p.roblox_id.trim().is_empty() { "pas publié" } else { "…" };
+                            for _ in 0..3 {
+                                ui.label(RichText::new(why).color(MUTED));
+                            }
+                        }
+                    }
+                    let todo: Vec<&str> = STEPS.iter().zip(p.steps).filter(|(_, d)| !d).map(|(s, _)| *s).collect();
+                    let todo = if todo.is_empty() { "rien, bravo !".to_string() } else { todo.join(", ") };
+                    let (todo, extra) = (todo, p.retours.len() + p.balance.len());
+                    ui.label(if extra > 0 { format!("{todo} (+{extra} idées des retours)") } else { todo });
+                    let last = p.work.last().map(|w| format!("{} · {}", w.agent, w.date)).unwrap_or_else(|| "—".into());
+                    ui.label(RichText::new(last).color(MUTED).small());
+                    if ui.small_button("Ouvrir").clicked() {
+                        open = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(i) = open {
+            self.saved.current = i;
+            self.page = Page::Project;
+        }
+    }
+
+    /// Frise des versions du jeu actuel, avec un retour en un clic.
+    fn page_history(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Historique", "Chaque version du jeu actuel, ce qui a changé, et un retour en un clic (copie gardée dans la place).");
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get(i) else {
+            ui.label("Ajoute d'abord un jeu dans Mes jeux.");
+            return;
+        };
+        let busy = self.agents_busy;
+        let mut save = false;
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.version_label).desired_width(320.0).hint_text("Nom de la version (ex. « avant la boutique »)"));
+            if ui.add_enabled(!busy, egui::Button::new("Enregistrer une version")).clicked() {
+                save = true;
+            }
+        });
+        ui.label(RichText::new(format!("La place garde les {} dernières versions (dans ServerStorage). Un retour enregistre d'abord la version actuelle : il s'annule aussi.", sauvegarde::MAX)).color(MUTED).small());
+        ui.add_space(8.0);
+        let timeline = p.timeline();
+        let mut back = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if timeline.is_empty() {
+                ui.label(RichText::new("Pas encore de version : elles arrivent avec le travail des agents.").color(MUTED));
+            }
+            for (v, available) in &timeline {
+                ui.horizontal(|ui| {
+                    theme::dot(ui, if *available { VIOLET } else { MUTED });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&v.label).strong());
+                        ui.label(RichText::new(&v.date).color(MUTED).small());
+                        if !v.changes.is_empty() {
+                            ui.label(RichText::new(format!("Ensuite : {}", v.changes)).small());
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !available {
+                            ui.label(RichText::new("plus gardée").color(MUTED).small());
+                        } else if !busy {
+                            if self.confirm_version.as_deref() == Some(v.id.as_str()) {
+                                if ui.small_button("Oui, revenir").clicked() {
+                                    back = Some(v.id.clone());
+                                }
+                                if ui.small_button("Non").clicked() {
+                                    self.confirm_version = None;
+                                }
+                            } else if ui.small_button("Revenir ici").clicked() {
+                                self.confirm_version = Some(v.id.clone());
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if save {
+            let label = if self.version_label.trim().is_empty() { "Version enregistrée à la main".to_string() } else { self.version_label.trim().to_string() };
+            self.version_label.clear();
+            self.save_version(label, None);
+        }
+        if let Some(id) = back {
+            self.confirm_version = None;
+            self.save_version("Version avant un retour en arrière".into(), Some(id));
+        }
+    }
+
+    /// Enregistre la place comme une version, puis (si `back`) la remet comme dans la version `back`.
+    fn save_version(&mut self, label: String, back: Option<String>) {
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get(i) else { return };
+        self.agents_busy = true;
+        let (name, tx) = (p.name.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let Some(m) = connect_studio(&tx) else {
+                let _ = tx.send(Msg::Restored(i, name, String::new(), Err("Studio n'est pas connecté".into())));
+                return;
+            };
+            match sauvegarde::snapshot(&m) {
+                Ok(id) => {
+                    let changes = if back.is_some() { "retour à une version plus ancienne".into() } else { String::new() };
+                    let _ = tx.send(Msg::Version(i, name.clone(), projects::Version { id, date: String::new(), label, changes }));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Log(false, format!("Historique : version impossible à enregistrer ({e})")));
+                }
+            }
+            match back {
+                Some(id) => {
+                    let r = sauvegarde::restore(&m, &id);
+                    let _ = tx.send(Msg::Restored(i, name, id, r));
+                }
+                None => {
+                    let _ = tx.send(Msg::Restored(i, name, String::new(), Ok("version enregistrée".into())));
+                }
+            }
+        });
+    }
+
+    /// Agents Sécurité et Performance : analyse de la place ouverte dans Studio.
+    fn page_check(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Sécurité et performance", "Cherche les failles anti-triche et ce qui fait ramer la place, puis corrige.");
+        let (i, tx) = (self.saved.current, self.tx.clone());
+        let name = self.saved.projects.get(i).map(|p| p.name.clone()).unwrap_or_default();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card(ui, |ui| {
+                ui.label(RichText::new("🛡 Agent Sécurité").strong().size(16.0));
+                ui.label(RichText::new("RemoteEvent non vérifiés, argent modifiable par le client, backdoors des modèles gratuits (require, loadstring).").color(MUTED));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.security_busy, egui::Button::new("Analyser les scripts")).clicked() {
+                        self.security_busy = true;
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let r = match connect_studio(&tx) {
+                                Some(m) => securite::read_scripts(&m).map(|s| {
+                                    let issues = securite::audit(&s);
+                                    (s, issues)
+                                }),
+                                None => Err("Studio n'est pas connecté".into()),
+                            };
+                            let _ = tx.send(Msg::Security(r));
+                        });
+                    }
+                    if self.security_busy {
+                        ui.spinner();
+                    }
+                });
+                match &self.issues {
+                    Some(Err(e)) => {
+                        ui.colored_label(RED, e);
+                    }
+                    Some(Ok(list)) if list.is_empty() => {
+                        ui.colored_label(GREEN, format!("Aucune faille trouvée dans {} scripts.", self.scripts.len()));
+                    }
+                    Some(Ok(list)) => {
+                        for issue in list {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::dot(ui, if issue.severe { RED } else { YELLOW });
+                                ui.label(RichText::new(&issue.path).strong());
+                                ui.label(&issue.text);
+                            });
+                        }
+                        if ui.add_enabled(!self.security_busy, egui::Button::new("Corriger avec l'IA")).on_hover_text("Copie la place avant (page Historique), puis réécrit chaque script fautif.").clicked() {
+                            self.security_busy = true;
+                            let (cfg, scripts, issues, tx, name) = (self.saved.ai.clone(), self.scripts.clone(), list.clone(), tx.clone(), name.clone());
+                            std::thread::spawn(move || {
+                                let Some(m) = connect_studio(&tx) else {
+                                    let _ = tx.send(Msg::SecurityFixed(vec!["✘ Studio n'est pas connecté".into()]));
+                                    return;
+                                };
+                                let (log, backup) = securite::fix_all(&cfg, &m, &scripts, &issues);
+                                let changes = format!("{} script(s) corrigé(s)", log.iter().filter(|l| l.starts_with('✔')).count());
+                                let _ = tx.send(Msg::Version(i, name, projects::Version { id: backup, date: String::new(), label: "Avant l'agent Sécurité".into(), changes }));
+                                let _ = tx.send(Msg::SecurityFixed(log));
+                            });
+                        }
+                    }
+                    None => {}
+                }
+                for l in &self.security_log {
+                    ui.label(RichText::new(l).small());
+                }
+            });
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("⚡ Agent Performance").strong().size(16.0));
+                ui.label(RichText::new("Compte pièces, scripts, lumières et effets, mesure la mémoire de Studio, et allège la map.").color(MUTED));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.perf_busy, egui::Button::new("Mesurer")).clicked() {
+                        self.perf_busy = true;
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let r = match connect_studio(&tx) {
+                                Some(m) => performance::measure(&m),
+                                None => Err("Studio n'est pas connecté".into()),
+                            };
+                            let _ = tx.send(Msg::Perf(r));
+                        });
+                    }
+                    if ui.add_enabled(!self.perf_busy, egui::Button::new("Alléger la map")).on_hover_text("Streaming, ombres des petites pièces, maillages en détail automatique, décor ancré. Annulable dans Historique.").clicked() {
+                        self.perf_busy = true;
+                        let (tx, name) = (tx.clone(), name.clone());
+                        std::thread::spawn(move || {
+                            let r = match connect_studio(&tx) {
+                                Some(m) => performance::optimize(&m).inspect(|(out, backup)| {
+                                    let v = projects::Version { id: backup.clone(), date: String::new(), label: "Avant l'agent Performance".into(), changes: out.clone() };
+                                    let _ = tx.send(Msg::Version(i, name, v));
+                                    let _ = tx.send(Msg::Log(true, format!("Agent Performance : {out}")));
+                                }).and_then(|_| performance::measure(&m)),
+                                None => Err("Studio n'est pas connecté".into()),
+                            };
+                            let _ = tx.send(Msg::Perf(r));
+                        });
+                    }
+                    if self.perf_busy {
+                        ui.spinner();
+                    }
+                });
+                match &self.perf {
+                    Some(Err(e)) => {
+                        ui.colored_label(RED, e);
+                    }
+                    Some(Ok(m)) => {
+                        ui.label(RichText::new(format!(
+                            "{} objets · {} pièces ({} non ancrées, {} maillages, {} unions) · {} scripts · {} lumières · {} effets · streaming {} · {} Mo",
+                            fmt_num(m.instances), fmt_num(m.parts), m.unanchored, m.meshes, m.unions, m.scripts, m.lights, m.effects,
+                            if m.streaming { "oui" } else { "non" }, m.memory
+                        )).color(BLUE));
+                        if !m.heavy.is_empty() {
+                            let h: Vec<String> = m.heavy.iter().map(|h| format!("{} ({})", h.name, fmt_num(h.count))).collect();
+                            ui.label(RichText::new(format!("Plus lourds : {}", h.join(", "))).small());
+                        }
+                        for a in performance::advice(m) {
+                            ui.label(format!("• {a}"));
+                        }
+                    }
+                    None => {}
+                }
+            });
+        });
+    }
+
     fn page_log(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Journal", "Tout ce qui s'est passé entre l'appli, l'IA et Studio.");
         card(ui, |ui| {
@@ -2195,6 +2548,9 @@ impl eframe::App for App {
                     Page::Code => self.page_code(ui),
                     Page::Catalog => self.page_catalog(ui),
                     Page::Games => self.page_games(ui),
+                    Page::Dashboard => self.page_dashboard(ui),
+                    Page::History => self.page_history(ui),
+                    Page::Check => self.page_check(ui),
                     Page::Publish => self.page_publish(ui),
                     Page::Library => self.page_library(ui),
                     Page::Settings => self.page_settings(ui),
