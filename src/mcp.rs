@@ -136,7 +136,18 @@ impl Mcp {
     pub fn playtest(&self, secs: u64, play: &str) -> Result<Playtest, String> {
         let start = self.find(&["start_stop_play"]).ok_or("pas d'outil de test")?.clone();
         let console = self.find(&["get_console_output"]).ok_or("pas d'outil console")?.clone();
-        let mode = |v: &str| self.args_for(&start, &[(&["mode", "action", "state", "play_mode"], v)]);
+        // Serveur intégré : is_start (booléen) ; ancien serveur : mode = start_play / stop.
+        let mode = |v: &str| {
+            let mut args = self.args_for(&start, &[(&["mode", "action", "state", "play_mode"], v)]);
+            if let Some(props) = start.input_schema.get("properties").and_then(Value::as_object) {
+                for (name, schema) in props {
+                    if schema.get("type").and_then(Value::as_str) == Some("boolean") {
+                        args.insert(name.clone(), json!(v != "stop"));
+                    }
+                }
+            }
+            args
+        };
         let read = || self.call(&console.name, self.args_for(&console, &[]));
         let before = read().unwrap_or_default();
         self.call(&start.name, mode("start_play"))?;
