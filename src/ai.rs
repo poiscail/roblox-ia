@@ -104,7 +104,7 @@ pub struct Agent {
 
 /// Dans l'ordre de passage : chacun voit ce que les précédents ont créé (noms, RemoteEvent, leaderstats).
 /// Règles des nouveaux agents (Données, Économie) reprises d'agency-agents (MIT, msitarzewski/agency-agents).
-pub const AGENTS: [Agent; 7] = [
+pub const AGENTS: [Agent; 8] = [
     Agent {
         name: "Assets",
         key: "assets",
@@ -153,6 +153,29 @@ pub const AGENTS: [Agent; 7] = [
                  Robux : constantes GAME_PASS_ID et PRODUIT_ID en haut, à 0 par défaut (le créateur les remplira) et ignorées \
                  si 0 ; game pass vérifié avec pcall(MarketplaceService.UserOwnsGamePassAsync, …) ; \
                  produits via MarketplaceService.ProcessReceipt qui renvoie PurchaseGranted seulement une fois l'objet donné.",
+    },
+    Agent {
+        name: "Multijoueur",
+        key: "multijoueur",
+        role: "Équipes, classements, synchro serveur",
+        step: 2,
+        classes: &["Teams", "Team", "Players", "OrderedDataStore", "RemoteEvent", "ReplicatedStorage", "Script"],
+        // S'appuie sur ce que Roblox fait déjà : Teams (liste des joueurs par équipe), leaderstats (classement
+        // affiché par Roblox), OrderedDataStore (classement global) et réplication des attributs (synchro).
+        prompt: "Tu es l'agent MULTIJOUEUR. Tu prépares le jeu pour plusieurs joueurs, côté serveur. \
+                 Équipes (si demandées) : des Team dans le service Teams avec TeamColor distincts et AutoAssignable = true ; ne crée pas de Teams si le jeu est en solo ou chacun pour soi. \
+                 Un Script « Multijoueur_IA » dans ServerScriptService (remplace-le s'il existe) qui : \
+                 équilibre les équipes à l'arrivée d'un joueur (le moins rempli) ; \
+                 tient le classement avec les leaderstats (réutilise celles de l'agent Données, sinon crée-les) ; \
+                 garde un classement global dans l'OrderedDataStore « Classement_v1 » (SetAsync dans pcall à PlayerRemoving, \
+                 GetSortedAsync(false, 10) toutes les 60 s) et publie le top 10 dans un attribut texte « Top10 » de \
+                 ReplicatedStorage.Multijoueur_IA ; \
+                 synchronise l'état de la partie (attributs « Etat » et « Temps » sur ce Folder, réglés par le serveur seul ; \
+                 Roblox les réplique à tous les clients). \
+                 Crée le Folder « Multijoueur_IA » dans ReplicatedStorage avec un RemoteEvent « Action » (remplace-le s'il existe). \
+                 Règles : le serveur décide de tout (scores, équipes, victoires) ; vérifie chaque message du client \
+                 (type, joueur vivant, délai d'au moins 0,2 s entre deux actions) et n'en croit aucune valeur ; \
+                 gère PlayerRemoving pour ne rien laisser derrière.",
     },
     Agent {
         name: "Scripts",
@@ -719,8 +742,8 @@ mod tests {
 
     #[test]
     fn plan_is_parsed() {
-        let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"scripts\": \"des pièces\"} ok").unwrap();
-        assert_eq!(p, vec!["", "une île", "", "", "des pièces", "", ""]);
+        let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"multijoueur\": \"2 équipes\", \"scripts\": \"des pièces\"} ok").unwrap();
+        assert_eq!(p, vec!["", "une île", "", "", "2 équipes", "des pièces", "", ""]);
         assert!(parse_plan("pas de json").is_err());
     }
 
@@ -738,7 +761,7 @@ mod tests {
     fn chef_reply_is_parsed() {
         let r = parse_chef("ok {\"reponse\": \"Je m'en occupe\", \"map\": \"\", \"ui\": \"un chrono\", \"scripts\": \" \", \"decision\": \"Chrono en haut\"}");
         assert_eq!(r.reply, "Je m'en occupe");
-        assert_eq!(r.tasks, vec!["", "", "", "", "", "un chrono", ""]);
+        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "un chrono", ""]);
         assert_eq!((r.model3d.as_str(), r.decision.as_str()), ("", "Chrono en haut"));
         // Réponse sans JSON : le chef parle simplement.
         let r = parse_chef("Bonne idée, garde 10 niveaux.");
