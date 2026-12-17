@@ -104,7 +104,25 @@ pub struct Agent {
 
 /// Dans l'ordre de passage : chacun voit ce que les précédents ont créé (noms, RemoteEvent, leaderstats).
 /// Règles des nouveaux agents (Données, Économie) reprises d'agency-agents (MIT, msitarzewski/agency-agents).
-pub const AGENTS: [Agent; 9] = [
+pub const AGENTS: [Agent; 12] = [
+    // Outil Terrain intégré de Studio (API Terrain : FillBlock, FillBall, FillCylinder, FillWedge, Air pour creuser).
+    Agent {
+        name: "Terrain",
+        key: "terrain",
+        role: "Relief, eau, grottes (outil Terrain)",
+        step: 0,
+        classes: &["Terrain", "Workspace"],
+        prompt: "Tu es l'agent TERRAIN. Tu sculptes le terrain de Studio (workspace.Terrain), pas de Part. \
+                 Outils : Terrain:FillBlock(CFrame, Vector3, Enum.Material), FillBall(Vector3, rayon, matériau), \
+                 FillCylinder(CFrame, hauteur, rayon, matériau), FillWedge(CFrame, Vector3, matériau). \
+                 Relief : collines et montagnes = plusieurs FillBall superposées, de rayons variés (boucle avec math.noise \
+                 pour une forme naturelle) ; plaines = FillBlock épais en Grass, Ground, Sand, Rock, Snow selon le style. \
+                 Eau : creuse d'abord avec Enum.Material.Air, puis remplis avec Enum.Material.Water (lac, rivière, mer). \
+                 Grottes : creuse dans la roche avec FillBall et FillCylinder en Enum.Material.Air, entrée au niveau du sol. \
+                 Reste dans une zone de 1024 studs autour de (0, 0, 0), sol vers Y = 0, et garde une zone plate près du centre \
+                 pour l'apparition. Ne fais pas workspace.Terrain:Clear() sauf si la tâche le demande. \
+                 Pas plus de 400 appels Fill (la place doit rester légère).",
+    },
     Agent {
         name: "Assets",
         key: "assets",
@@ -121,9 +139,28 @@ pub const AGENTS: [Agent; 9] = [
         step: 0,
         classes: &["Part", "Model", "Folder", "SpawnLocation", "Lighting", "Terrain"],
         prompt: "Tu es l'agent MAP. Tu construis le décor et le terrain : sol, bâtiments, obstacles, \
-                 décorations, points d'apparition (SpawnLocation), éclairage (Lighting). \
+                 décorations, points d'apparition (SpawnLocation). Le relief et l'eau sont faits par l'agent Terrain, \
+                 l'éclairage par l'agent Lumière : n'y touche pas. \
                  Range tout dans un Folder « Map_IA » dans Workspace (remplace-le s'il existe). \
                  Pièces ancrées (Anchored = true), couleurs et matériaux soignés.",
+    },
+    // Réglages intégrés de Roblox : Lighting, Atmosphere, Sky, Clouds, Bloom/ColorCorrection, ClockTime pour le jour et la nuit.
+    Agent {
+        name: "Lumière",
+        key: "lumiere",
+        role: "Éclairage, ciel, brouillard, jour et nuit",
+        step: 0,
+        classes: &["Lighting", "Atmosphere", "Sky", "Clouds", "BloomEffect", "ColorCorrectionEffect", "Script"],
+        prompt: "Tu es l'agent LUMIÈRE ET AMBIANCE. Tu règles game:GetService(\"Lighting\") selon le style du jeu \
+                 (joyeux, horreur, futuriste, cartoon…) : Technology (Enum.Technology.Future ou ShadowMap), Brightness, \
+                 Ambient, OutdoorAmbient, ClockTime, GeographicLatitude, ExposureCompensation. \
+                 Ciel : un Sky (ou garde celui de base), un Clouds dans workspace.Terrain (Cover, Density, Color). \
+                 Brouillard : un Atmosphere dans Lighting (Density, Offset, Color, Decay, Glare, Haze), pas FogEnd. \
+                 Effets : BloomEffect et ColorCorrectionEffect légers dans Lighting. \
+                 Nomme tes objets avec le suffixe « _IA » et remplace ceux qui existent déjà. \
+                 Cycle jour/nuit (si demandé ou si le jeu est en extérieur) : un Script « JourNuit_IA » dans ServerScriptService \
+                 (remplace-le s'il existe) avec une constante DUREE_JOUR en minutes en haut, qui avance Lighting.ClockTime \
+                 dans une boucle task.wait(0.1) et règle Atmosphere.Density plus haute la nuit.",
     },
     Agent {
         name: "Données",
@@ -222,6 +259,26 @@ pub const AGENTS: [Agent; 9] = [
                  Interface moderne, lisible sur PC et mobile (Scale plutôt qu'Offset). \
                  La logique côté client va dans un LocalScript dans ce ScreenGui (remplis sa propriété Source). \
                  Une boutique envoie seulement l'objet voulu au RemoteEvent de l'agent Économie, jamais un prix.",
+    },
+    Agent {
+        name: "Tutoriel",
+        key: "tutoriel",
+        role: "Accueil des nouveaux joueurs (flèches, bulles d'aide)",
+        step: 1,
+        classes: &["ScreenGui", "Frame", "TextLabel", "TextButton", "Beam", "Attachment", "BillboardGui", "RemoteEvent", "DataStoreService"],
+        prompt: "Tu es l'agent TUTORIEL. Tu crées l'accueil des nouveaux joueurs, en étapes courtes (3 à 6). \
+                 Un Folder « Tutoriel_IA » dans Workspace avec une Part ancrée, invisible, sans collision par étape \
+                 (nommée « Etape1 », « Etape2 »…), placée sur l'objet à montrer (ce que les autres agents ont créé, ex. Map_IA). \
+                 Un ScreenGui « Tutoriel_IA » dans StarterGui (remplace-le s'il existe, ResetOnSpawn = false) : une bulle d'aide \
+                 (Frame arrondie avec UICorner, TextLabel, bouton « Suivant » et bouton « Passer »), en Scale pour PC et mobile. \
+                 Un LocalScript dedans, avec une table ETAPES = { { texte = \"…\", cible = \"Etape1\" }, … } en haut : \
+                 pour chaque étape, une flèche = Beam entre une Attachment du HumanoidRootPart et une Attachment de la cible \
+                 (Width0 = 1, Color vif, FaceCamera = true) et un BillboardGui « ▼ » au-dessus de la cible ; l'étape passe \
+                 quand le joueur clique Suivant ou arrive à moins de 10 studs de la cible. \
+                 Il ne s'affiche que si le joueur n'a pas l'attribut « TutorielFini ». \
+                 Un Script « Tutoriel_IA » dans ServerScriptService et un RemoteEvent « TutorielFini » dans ReplicatedStorage \
+                 (remplace-les s'ils existent) : à l'arrivée, lit le DataStore « Tutoriel_v1 » (pcall) et met l'attribut \
+                 TutorielFini sur le joueur ; quand le client envoie TutorielFini, l'enregistre (pcall) et met l'attribut.",
     },
     Agent {
         name: "Son",
@@ -765,7 +822,7 @@ mod tests {
     #[test]
     fn plan_is_parsed() {
         let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"multijoueur\": \"2 équipes\", \"scripts\": \"des pièces\"} ok").unwrap();
-        assert_eq!(p, vec!["", "une île", "", "", "2 équipes", "des pièces", "", "", ""]);
+        assert_eq!(p, vec!["", "", "une île", "", "", "", "2 équipes", "des pièces", "", "", "", ""]);
         assert!(parse_plan("pas de json").is_err());
     }
 
@@ -783,7 +840,7 @@ mod tests {
     fn chef_reply_is_parsed() {
         let r = parse_chef("ok {\"reponse\": \"Je m'en occupe\", \"map\": \"\", \"ui\": \"un chrono\", \"scripts\": \" \", \"decision\": \"Chrono en haut\"}");
         assert_eq!(r.reply, "Je m'en occupe");
-        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "", "un chrono", ""]);
+        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "", "", "", "un chrono", "", ""]);
         assert_eq!((r.model3d.as_str(), r.decision.as_str()), ("", "Chrono en haut"));
         // Réponse sans JSON : le chef parle simplement.
         let r = parse_chef("Bonne idée, garde 10 niveaux.");

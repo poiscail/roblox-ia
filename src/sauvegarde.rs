@@ -2,12 +2,12 @@
 //! sauvegarde est rangée dans ServerStorage/RobloxIA_Sauvegardes (les scripts n'y tournent pas).
 //! « Annuler » remet la place comme elle était juste avant ce travail : ça défait aussi les
 //! travaux faits après. Marche avec le MCP officiel comme avec le plugin (c'est du Luau).
-//! Les 5 dernières sauvegardes sont gardées, et elles restent dans la place enregistrée.
+//! Les 10 dernières sauvegardes sont gardées, et elles restent dans la place enregistrée.
 
 use crate::mcp::Mcp;
 
 /// Nombre de sauvegardes gardées dans la place.
-pub const MAX: usize = 5;
+pub const MAX: usize = 10;
 
 /// Début commun des deux scripts : où sont les sauvegardes et ce qui est copié.
 const COMMON: &str = r#"local ID = "__ID__"
