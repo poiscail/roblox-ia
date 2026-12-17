@@ -39,8 +39,8 @@ pub struct Issue {
 /// Lit les scripts de la place ouverte dans Studio.
 pub fn read_scripts(mcp: &Mcp) -> Result<Vec<Script>, String> {
     let out = mcp.run_luau(SCRIPTS_LUAU)?;
-    let start = out.find('[').ok_or("Studio n'a pas renvoyé la liste des scripts")?;
-    serde_json::from_str(&out[start..out.rfind(']').unwrap_or(out.len() - 1) + 1]).map_err(|e| format!("liste des scripts illisible : {e}"))
+    let json = crate::ai::json_part(&out, '[', ']').ok_or("Studio n'a pas renvoyé la liste des scripts")?;
+    serde_json::from_str(json).map_err(|e| format!("liste des scripts illisible : {e}"))
 }
 
 /// Cherche les failles connues dans chaque script.

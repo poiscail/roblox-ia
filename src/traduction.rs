@@ -58,9 +58,8 @@ fn translate(cfg: &AiConfig, texts: &[String], langs: &[String]) -> Result<Map<S
 
 /// Garde l'objet JSON de la réponse, même entouré de texte ou de ```.
 fn parse_reply(reply: &str) -> Result<Map<String, Value>, String> {
-    let start = reply.find('{').ok_or("l'IA n'a pas renvoyé de JSON")?;
-    let end = reply.rfind('}').ok_or("l'IA n'a pas renvoyé de JSON")?;
-    match serde_json::from_str(&reply[start..=end]) {
+    let json = ai::json_part(reply, '{', '}').ok_or("l'IA n'a pas renvoyé de JSON")?;
+    match serde_json::from_str(json) {
         Ok(Value::Object(m)) => Ok(m),
         _ => Err("JSON de l'IA illisible".into()),
     }
@@ -97,7 +96,7 @@ fn run(mcp: &Option<Mcp>, code: &str) -> Result<String, String> {
 fn translate_ui(cfg: &AiConfig, langs: &[String], mcp: &Option<Mcp>) -> Result<String, String> {
     let raw = run(mcp, TEXTS_LUAU)?;
     // Le MCP peut entourer la valeur de texte : on garde la liste JSON.
-    let list = &raw[raw.find('[').unwrap_or(0)..=raw.rfind(']').unwrap_or(raw.len().saturating_sub(1))];
+    let list = ai::json_part(&raw, '[', ']').unwrap_or(&raw);
     let texts: Vec<String> = serde_json::from_str(list).map_err(|_| format!("liste des textes illisible : {raw}"))?;
     if texts.is_empty() {
         return Ok("aucun texte dans StarterGui".into());

@@ -94,8 +94,8 @@ pub struct Mesure {
 
 pub fn measure(mcp: &Mcp) -> Result<Mesure, String> {
     let out = mcp.run_luau(MEASURE_LUAU)?;
-    let start = out.find('{').ok_or("Studio n'a pas renvoyé de mesure")?;
-    serde_json::from_str(&out[start..=out.rfind('}').unwrap_or(start)]).map_err(|e| format!("mesure illisible : {e}"))
+    let json = crate::ai::json_part(&out, '{', '}').ok_or("Studio n'a pas renvoyé de mesure")?;
+    serde_json::from_str(json).map_err(|e| format!("mesure illisible : {e}"))
 }
 
 /// Conseils d'après la mesure. Seuils tirés des recommandations Roblox pour mobile.
