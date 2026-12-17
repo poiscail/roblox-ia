@@ -17,6 +17,7 @@ mod roblox;
 mod testeur;
 mod sauvegarde;
 mod theme;
+mod thumbnails;
 mod traduction;
 
 use eframe::egui::{self, Color32, RichText};
