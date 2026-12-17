@@ -294,7 +294,7 @@ impl crate::App {
         let mut check = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("« {name} » : {ready} / {} prêts", items.len())).strong().size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if self.publish.checking { "Vérification…" } else { "Vérifier dans Studio" };
@@ -355,7 +355,7 @@ impl crate::App {
                 }
                 ui.label(RichText::new(path.display().to_string()).color(MUTED).small());
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = if self.publish.icon_busy { "Création…" } else if p.icon_path.is_empty() { "Créer l'icône" } else { "Une autre" };
                 if ui.add_enabled(!self.publish.icon_busy, egui::Button::new(label)).clicked() {
                     make = true;
@@ -406,7 +406,7 @@ impl crate::App {
             if let Some(Err(e)) = &self.publish.shots {
                 ui.label(RichText::new(e).color(RED).small());
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = if self.publish.shots_busy { "Captures…" } else { "Faire les images" };
                 if ui.add_enabled(!self.publish.shots_busy, egui::Button::new(label)).clicked() {
                     make = true;
@@ -437,7 +437,7 @@ impl crate::App {
         card(ui, |ui| {
             ui.label(RichText::new("Description").strong().size(16.0));
             ui.add(egui::TextEdit::multiline(&mut p.description).desired_rows(5).desired_width(f32::INFINITY).hint_text("Ce que les joueurs liront sur la page du jeu."));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = if busy { "Écriture…" } else { "Écrire avec l'IA" };
                 if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                     write = true;

@@ -45,7 +45,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_min_inner_size([640.0, 480.0])
             .with_title("Roblox IA"),
         ..Default::default()
     };
@@ -698,20 +698,20 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(20.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
             ui.label(RichText::new("Roblox").size(22.0).strong().color(VIOLET));
             ui.label(RichText::new("IA").size(22.0).strong().color(BLUE));
         });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(10.0);
             ui.label(RichText::new("Studio, piloté par l'IA").color(MUTED));
         });
         ui.add_space(20.0);
 
         // Le menu défile si la fenêtre est trop basse pour toutes les pages.
-        egui::ScrollArea::vertical().max_height((ui.available_height() - 150.0).max(120.0)).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height((ui.available_height() - if ui.ctx().screen_rect().height() >= 700.0 { 150.0 } else { 70.0 }).max(120.0)).show(ui, |ui| {
             for (page, icon, label) in [
                 (Page::Project, "📁", "Projet"),
                 (Page::Agents, "🤖", "Agents IA"),
@@ -738,18 +738,22 @@ impl App {
         });
 
         // Pousse la carte d'état en bas du menu.
-        ui.add_space((ui.available_height() - 140.0).max(0.0));
+        let card_h = if ui.ctx().screen_rect().height() >= 700.0 { 140.0 } else { 60.0 };
+        ui.add_space((ui.available_height() - card_h).max(0.0));
         let (dot, title, detail) = match &self.place {
             Ok(v) => (GREEN, "Studio connecté", v["place"].as_str().unwrap_or("?").to_string()),
             Err(e) => (YELLOW, "En attente de Studio", e.clone()),
         };
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 theme::dot(ui, dot);
                 ui.label(RichText::new(title).strong());
             });
-            ui.label(RichText::new(detail).color(MUTED).small());
-            ui.label(RichText::new("Via le serveur MCP officiel de Studio").color(BLUE).small());
+            // Fenêtre basse : carte réduite, pour laisser la place au menu.
+            if ui.ctx().screen_rect().height() >= 700.0 {
+                ui.label(RichText::new(detail).color(MUTED).small());
+                ui.label(RichText::new("Via le serveur MCP officiel de Studio").color(BLUE).small());
+            }
         });
     }
 
@@ -758,7 +762,7 @@ impl App {
         card(ui, |ui| {
             ui.add(egui::TextEdit::multiline(&mut self.request).desired_rows(4).desired_width(f32::INFINITY).hint_text("Ex. : un simulateur de pizzeria avec une boutique…"));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Projet").color(MUTED));
                 let names: Vec<String> = self.saved.projects.iter().map(|p| p.name.clone()).collect();
                 let current = names.get(self.saved.current).cloned().unwrap_or_default();
@@ -779,7 +783,7 @@ impl App {
                 }
                 ui.checkbox(&mut self.plan_first, "Voir le plan avant de construire");
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let first = ai::candidates(&self.saved.ai).into_iter().next().unwrap_or_else(|| self.saved.ai.clone());
                 let how = if self.saved.ai.manual { "choisie dans Réglages" } else { "choisie toute seule, la meilleure qui a une clé" };
                 ui.label(RichText::new(format!("IA : {} ({how}).", short_host(&first.url))).color(MUTED).small());
@@ -799,7 +803,7 @@ impl App {
                 // Une ligne par agent : nom à largeur fixe, puis la tâche sur toute la largeur restante
                 // (dans une Grid, le champ n'avait presque pas de place : une lettre par ligne).
                 for (agent, task) in ai::AGENTS.iter().zip(plan.iter_mut()) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(agent.name).color(VIOLET).strong()));
                         let w = (ui.available_width() - 70.0).max(200.0);
                         ui.add(egui::TextEdit::multiline(task).desired_rows(2).desired_width(w).hint_text("vide = cet agent ne fait rien"));
@@ -809,7 +813,7 @@ impl App {
                     });
                     ui.add_space(4.0);
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if primary_button(ui, "Construire").clicked() {
                         go = Some(Some(plan.clone()));
                     }
@@ -829,13 +833,14 @@ impl App {
             None => {}
         }
 
-        // Chef puis un agent par carte, 4 cartes par ligne.
+        // Chef puis un agent par carte, de 1 à 4 cartes par ligne selon la largeur.
         let names: Vec<&str> = std::iter::once("Chef de projet").chain(ai::AGENTS.iter().map(|a| a.name)).collect();
         let roles: Vec<&str> = std::iter::once("Découpe la demande").chain(ai::AGENTS.iter().map(|a| a.role)).collect();
-        for row in 0..names.len().div_ceil(4) {
-            ui.columns(4, |cols| {
+        let per_row = ((ui.available_width() / 230.0) as usize).clamp(1, 4);
+        for row in 0..names.len().div_ceil(per_row) {
+            ui.columns(per_row, |cols| {
                 for (c, ui) in cols.iter_mut().enumerate() {
-                    let i = row * 4 + c;
+                    let i = row * per_row + c;
                     if i >= names.len() {
                         break;
                     }
@@ -847,7 +852,7 @@ impl App {
                         _ => YELLOW,
                     };
                     card(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             theme::dot(ui, color);
                             ui.label(RichText::new(names[i]).strong());
                         });
@@ -996,7 +1001,7 @@ impl App {
         let Some(Ok(Some(rel))) = self.update.clone() else { return };
         let mut install = false;
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Nouvelle version {} disponible (tu as {}).", rel.version, maj::VERSION)).strong().color(GREEN));
                 if self.update_busy {
                     ui.spinner();
@@ -1034,7 +1039,7 @@ impl App {
 
     fn page_project(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Projet", "La mémoire du jeu : plan, place, décisions, travail des agents, et le chat avec le chef.");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Jeu actif").color(MUTED));
             let names: Vec<String> = self.saved.projects.iter().map(|p| p.name.clone()).collect();
             let current = names.get(self.saved.current).cloned().unwrap_or_default();
@@ -1047,8 +1052,8 @@ impl App {
             });
             ui.label(RichText::new("(ajoute ou importe des jeux dans Mes jeux)").color(MUTED).small());
         });
-        ui.horizontal(|ui| {
-            let r = ui.add_enabled(!self.agents_busy, egui::TextEdit::singleline(&mut self.idea).desired_width(420.0).hint_text("Nouveau jeu en une phrase : « un obby dans l'espace »"));
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add_enabled(!self.agents_busy, egui::TextEdit::singleline(&mut self.idea).desired_width(fit(ui, 420.0)).hint_text("Nouveau jeu en une phrase : « un obby dans l'espace »"));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if !self.agents_busy && (secondary_button(ui, "Créer le jeu").clicked() || enter) {
                 self.game_from_idea();
@@ -1089,7 +1094,7 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let r = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.chat_input).desired_width(ui.available_width() - 110.0).hint_text("Ton message au chef…"));
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if busy {
@@ -1100,7 +1105,7 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.bug_input).desired_width(ui.available_width() - 150.0).hint_text("Un bug ? Décris-le : le Testeur le reproduit dans Studio puis le corrige"));
                     if !busy && secondary_button(ui, "Corriger ce bug").clicked() {
                         fix_bug = true;
@@ -1110,7 +1115,7 @@ impl App {
             ui.add_space(12.0);
             // Plan de jeu : validé avant toute construction.
             card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Plan de jeu").strong());
                     if p.plan_ok() {
                         ui.label(RichText::new("✔ validé").color(GREEN));
@@ -1130,7 +1135,7 @@ impl App {
                     ui.label(RichText::new("ou décris ton idée au chef dans le chat.").color(MUTED).small());
                 });
                 ui.add_enabled(!busy, egui::TextEdit::multiline(&mut p.plan).desired_rows(6).desired_width(f32::INFINITY).hint_text("Genre, boucle de jeu, écrans, objets, règles…"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if !busy && !p.plan_ok() && !p.plan.trim().is_empty() {
                         // Mode « depuis une phrase » : un clic, et tout le plan se construit puis se teste.
                         if primary_button(ui, "Valider et tout construire").clicked() {
@@ -1152,7 +1157,7 @@ impl App {
             ui.add_space(12.0);
             // Images de référence
             card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Images de référence").strong());
                     if refs_busy > 0 {
                         ui.spinner();
@@ -1163,7 +1168,7 @@ impl App {
                 let mut remove = None;
                 for (k, r) in p.references.iter_mut().enumerate() {
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(egui::Image::new(format!("file://{}", r.file.replace('\\', "/"))).max_width(160.0).max_height(100.0));
                         ui.vertical(|ui| {
                             ui.add(egui::TextEdit::multiline(&mut r.style).desired_rows(4).desired_width(f32::INFINITY));
@@ -1181,7 +1186,7 @@ impl App {
             ui.add_space(12.0);
             // Arbre de la place
             card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Arbre de la place").strong());
                     if !p.place_tree_date.is_empty() {
                         ui.label(RichText::new(format!("lu le {}", p.place_tree_date)).color(MUTED).small());
@@ -1206,7 +1211,7 @@ impl App {
                 ui.label(RichText::new("Décisions").strong());
                 let mut remove = None;
                 for (k, d) in p.decisions.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(&d.text);
                         ui.label(RichText::new(&d.date).color(MUTED).small());
                         if ui.small_button("Supprimer").clicked() {
@@ -1217,8 +1222,8 @@ impl App {
                 if let Some(k) = remove {
                     p.decisions.remove(k);
                 }
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_decision).desired_width(360.0).hint_text("Ex. : thème île tropicale"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_decision).desired_width(fit(ui, 360.0)).hint_text("Ex. : thème île tropicale"));
                     if secondary_button(ui, "Ajouter").clicked() {
                         p.add_decision(&self.new_decision);
                         self.new_decision.clear();
@@ -1324,8 +1329,8 @@ impl App {
     fn page_catalog(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Catalogue", "Cherche dans le Creator Store et insère en un clic dans Studio.");
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(320.0).hint_text("arbre, voiture, épée…"));
+            ui.horizontal_wrapped(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(fit(ui, 320.0)).hint_text("arbre, voiture, épée…"));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 for (i, (name, _)) in roblox::CATEGORIES.iter().enumerate() {
                     ui.selectable_value(&mut self.category, i, *name);
@@ -1355,7 +1360,7 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for a in list {
                         card(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 thumb(ui, a.thumb.as_deref());
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new(&a.name).strong());
@@ -1392,8 +1397,8 @@ impl App {
 
     fn page_games(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Mes jeux", "Avancement de chaque jeu, et stats Roblox une fois publié.");
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_project).desired_width(260.0).hint_text("Nom du nouveau jeu"));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_project).desired_width(fit(ui, 260.0)).hint_text("Nom du nouveau jeu"));
             if secondary_button(ui, "Ajouter").clicked() && !self.new_project.trim().is_empty() {
                 self.saved.projects.push(Project::new(self.new_project.trim()));
                 self.new_project.clear();
@@ -1402,9 +1407,9 @@ impl App {
                 self.refresh_all_stats();
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Ton ID utilisateur Roblox").color(MUTED));
-            ui.add(egui::TextEdit::singleline(&mut self.saved.roblox_user_id).desired_width(140.0).hint_text("dans l'URL de ton profil"));
+            ui.add(egui::TextEdit::singleline(&mut self.saved.roblox_user_id).desired_width(fit(ui, 140.0)).hint_text("dans l'URL de ton profil"));
             if secondary_button(ui, "Importer mes jeux publiés").clicked() {
                 match self.saved.roblox_user_id.trim().parse::<u64>() {
                     Ok(id) => {
@@ -1458,8 +1463,8 @@ impl App {
             publier::compare_view(ui, &self.saved.projects);
             for (i, p) in self.saved.projects.iter_mut().enumerate() {
                 card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(240.0).font(egui::TextStyle::Heading));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(fit(ui, 240.0)).font(egui::TextStyle::Heading));
                         if self.saved.current == i {
                             ui.label(RichText::new("projet actuel").color(VIOLET).small());
                         } else if ui.small_button("Choisir pour les agents").clicked() {
@@ -1477,9 +1482,9 @@ impl App {
                             ui.checkbox(done, *s);
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("ID Roblox").color(MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut p.roblox_id).desired_width(160.0).hint_text("ID de place"));
+                        ui.add(egui::TextEdit::singleline(&mut p.roblox_id).desired_width(fit(ui, 160.0)).hint_text("ID de place"));
                         if ui.small_button("Stats").clicked() {
                             refresh = Some(i);
                         }
@@ -1495,7 +1500,7 @@ impl App {
                             stats_row(ui, s);
                             let dau = p.analytics.as_ref().and_then(|a| a.as_ref().ok()).and_then(|a| a.first());
                             publier::history_view(ui, i, &p.history, dau);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if has_key {
                                     if ui.small_button("Stats avancées (30 jours)").clicked() {
                                         deep = Some((i, s.universe_id));
@@ -1511,7 +1516,7 @@ impl App {
                                 }
                                 Some(Ok(series)) => analytics_view(ui, i, series),
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if balance_busy {
                                     ui.spinner();
                                     ui.label(RichText::new("L'agent Équilibrage lit les chiffres…").color(MUTED).small());
@@ -1544,7 +1549,7 @@ impl App {
                                     ui.label(RichText::new(t).small());
                                 });
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if offers_busy {
                                     ui.spinner();
                                     ui.label(RichText::new("L'agent Monétisation prépare les offres…").color(MUTED).small());
@@ -1560,7 +1565,7 @@ impl App {
                                             ui.label(RichText::new(format!("{} · {} R$ · ID {id}", o.name, o.price)).small());
                                         }
                                         None => {
-                                            ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(160.0));
+                                            ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(fit(ui, 160.0)));
                                             ui.add(egui::DragValue::new(&mut o.price).range(1..=1_000_000).suffix(" R$"));
                                             if has_key && ui.small_button("Créer sur Roblox").clicked() {
                                                 create = Some((i, s.universe_id, k, o.clone()));
@@ -1571,7 +1576,7 @@ impl App {
                                 });
                             }
                             if !p.offers.is_empty() {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if !has_key {
                                         ui.label(RichText::new("Pour créer les offres sur Roblox : clé avec game-pass:write et developer-product:write dans Réglages.").color(MUTED).small());
                                     }
@@ -1712,8 +1717,8 @@ impl App {
             card(ui, |ui| {
                 ui.label(RichText::new(format!("Mises à jour (version {})", maj::VERSION)).strong());
                 ui.label(RichText::new("L'appli cherche la dernière version sur GitHub à chaque démarrage. Le dépôt est privé : colle un jeton GitHub qui peut lire le dépôt (permission Contents : lecture).").color(MUTED).small());
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.saved.github_token).password(true).desired_width(360.0).hint_text("jeton GitHub"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.github_token).password(true).desired_width(fit(ui, 360.0)).hint_text("jeton GitHub"));
                     if self.update_busy {
                         ui.spinner();
                     } else if secondary_button(ui, "Vérifier maintenant").clicked() {
@@ -1730,7 +1735,8 @@ impl App {
                     "Automatique : l'appli prend la meilleure IA qui a une clé (Gemini, puis Groq, Cerebras, OpenRouter, Ollama s'il tourne, Pollinations), avec le modèle à jour, et bascule toute seule si elle échoue. Colle juste tes clés gratuites."
                 }).color(MUTED).small());
                 ui.add_space(8.0);
-                egui::Grid::new("presets").num_columns(5).spacing([14.0, 10.0]).show(ui, |ui| {
+                // Une IA par bloc (nom et aide, puis clé et boutons qui reviennent à la ligne si la fenêtre est étroite).
+                ui.vertical(|ui| {
                     for p in &ai::PRESETS {
                         let used = self.saved.ai.manual && self.saved.ai.url == p.url;
                         ui.vertical(|ui| {
@@ -1738,9 +1744,10 @@ impl App {
                             ui.label(RichText::new(p.help).color(MUTED).small());
                             ui.hyperlink_to(RichText::new(if p.needs_key { "Obtenir la clé gratuite" } else { "Site" }).small(), p.key_url);
                         });
+                        ui.horizontal_wrapped(|ui| {
                         if p.needs_key {
                             let key = self.saved.ai.keys.entry(p.name.to_string()).or_default();
-                            ui.add(egui::TextEdit::singleline(key).password(true).desired_width(220.0).hint_text("clé API"));
+                            ui.add(egui::TextEdit::singleline(key).password(true).desired_width(fit(ui, 220.0)).hint_text("clé API"));
                         } else {
                             ui.label(RichText::new("pas de clé").color(MUTED).small());
                         }
@@ -1754,7 +1761,7 @@ impl App {
                             let key = self.saved.ai.keys.get(p.name).cloned().unwrap_or_default();
                             test = Some((p.name.to_string(), ai::AiConfig { key, ..p.config() }));
                         }
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             quota_gauge(ui, p.url);
                             // Seul OpenRouter donne son quota du jour sans faire d'appel à l'IA.
                             if p.name == "OpenRouter" && ui.small_button("⟳").on_hover_text("Lire le quota du jour").clicked() {
@@ -1769,7 +1776,8 @@ impl App {
                                 });
                             }
                         });
-                        ui.end_row();
+                        });
+                        ui.separator();
                     }
                 });
             });
@@ -1778,13 +1786,13 @@ impl App {
                 ui.label(RichText::new("IA personnalisée (toute adresse au format OpenAI, utilisée en premier)").strong());
                 egui::Grid::new("ai").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                     ui.label(RichText::new("Adresse").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.url).desired_width(520.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.url).desired_width(fit(ui, 520.0)));
                     ui.end_row();
                     ui.label(RichText::new("Modèle").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.model).desired_width(260.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.model).desired_width(fit(ui, 260.0)));
                     ui.end_row();
                     ui.label(RichText::new("Clé API").color(MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.key).password(true).desired_width(360.0).hint_text("vide = clé de la liste ci-dessus"));
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.ai.key).password(true).desired_width(fit(ui, 360.0)).hint_text("vide = clé de la liste ci-dessus"));
                     ui.end_row();
                 });
                 ui.add_space(8.0);
@@ -1810,7 +1818,7 @@ impl App {
                 ui.label(RichText::new("3. Colle la clé ici, puis « Stats avancées » dans Mes jeux.").color(MUTED).small());
                 ui.label(RichText::new("Pour que l'agent Monétisation crée les offres : coche aussi game-pass:write et developer-product:write sur ton jeu.").color(MUTED).small());
                 ui.hyperlink_to("Créer une clé API Roblox", "https://create.roblox.com/dashboard/credentials");
-                ui.add(egui::TextEdit::singleline(&mut self.saved.analytics_key).password(true).desired_width(420.0).hint_text("clé API Open Cloud"));
+                ui.add(egui::TextEdit::singleline(&mut self.saved.analytics_key).password(true).desired_width(fit(ui, 420.0)).hint_text("clé API Open Cloud"));
             });
         });
         if let Some((name, cfg)) = test {
@@ -1831,7 +1839,7 @@ impl App {
                     None if self.essai_busy && (i == 0 || matches!(self.essai[i - 1], Some(Ok(_)))) => ("…", TEXT, String::new()),
                     None => ("○", MUTED, String::new()),
                 };
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(mark).color(color));
                     ui.label(RichText::new(*name).color(color));
                 });
@@ -1840,7 +1848,7 @@ impl App {
                 }
             }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if !self.essai_busy && primary_button(ui, "Lancer l'essai").clicked() {
                     self.essai = Default::default();
                     self.essai_busy = true;
@@ -1859,8 +1867,8 @@ impl App {
         card(ui, |ui| {
             ui.label("Sélectionne un ou plusieurs objets dans Studio, donne un nom, puis garde-les.");
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.piece_name).hint_text("Nom (ex. Boutique, Chrono, Checkpoint)").desired_width(320.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.piece_name).hint_text("Nom (ex. Boutique, Chrono, Checkpoint)").desired_width(fit(ui, 320.0)));
                 if ui.add_enabled_ui(studio && !busy, |ui| primary_button(ui, "Garder la sélection")).inner.clicked() {
                     self.library_busy = true;
                     let from = self.saved.projects.get(self.saved.current).map(|p| p.name.clone()).unwrap_or_default();
@@ -1889,7 +1897,7 @@ impl App {
             ui.label("Tout le jeu en fichiers Rojo (scripts en .luau, le reste en .rbxm), à garder sur GitHub.");
             ui.add_space(6.0);
             let game = self.saved.projects.get(self.saved.current).map(|p| p.name.clone()).unwrap_or_default();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(studio && !busy, |ui| primary_button(ui, "Exporter vers Rojo")).inner.clicked() {
                     self.library_busy = true;
                     let (game, tx) = (game.clone(), self.tx.clone());
@@ -1908,7 +1916,7 @@ impl App {
             ui.label(RichText::new("Il faut Rojo 7.7 ou plus. Le terrain et les réglages des services ne sont pas exportés.").color(MUTED).small());
         });
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Filtrer :");
             for k in ["", "Script", "Interface", "Modèle"] {
                 let label = if k.is_empty() { "Tout" } else { k };
@@ -1925,7 +1933,7 @@ impl App {
         let (mut insert, mut delete) = (None, None);
         for (i, p) in self.saved.library.iter().enumerate().filter(|(_, p)| self.library_filter.is_empty() || p.kind == self.library_filter) {
             card(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&p.name).strong());
                         ui.label(RichText::new(format!("{} · va dans {} · de « {} » · {}", p.kind, p.service, p.from, p.date)).color(MUTED).small());
@@ -1962,7 +1970,7 @@ impl App {
         card(ui, |ui| {
             ui.add(egui::TextEdit::multiline(&mut self.model_request).desired_rows(3).desired_width(f32::INFINITY));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let busy = self.model_busy;
                 if ui.add_enabled_ui(!busy, |ui| primary_button(ui, "Créer le modèle")).inner.clicked() {
                     self.model_busy = true;
@@ -1996,7 +2004,7 @@ impl App {
                 ui.add(egui::Image::new(tex).max_width(ui.available_width().min(640.0)));
             }
             ui.label(RichText::new("Dans Studio : Fichier > Importer 3D, puis choisis le fichier .glb.").color(MUTED));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if primary_button(ui, "Montrer le fichier").clicked() {
                     // Ouvre l'explorateur avec le .glb sélectionné, prêt à glisser dans l'importeur de Studio.
                     let _ = std::process::Command::new("explorer").arg(format!("/select,{}", m.glb.display())).spawn();
@@ -2018,7 +2026,7 @@ impl App {
             ui.label(RichText::new("Description du jeu (facultatif)").color(MUTED));
             ui.add(egui::TextEdit::multiline(&mut self.description).desired_rows(3).desired_width(f32::INFINITY));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let busy = self.translate_busy;
                 if ui.add_enabled_ui(!busy, |ui| primary_button(ui, "Traduire")).inner.clicked() {
                     self.translate_busy = true;
@@ -2049,7 +2057,7 @@ impl App {
             ui.add_space(8.0);
             ui.label(RichText::new("À coller dans le Creator Dashboard > Localisation").color(MUTED));
             for (lang, text) in &t.description {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if secondary_button(ui, "Copier").clicked() {
                         ui.ctx().copy_text(text.clone());
                     }
@@ -2069,7 +2077,7 @@ impl App {
             for &(i, start, end) in &list {
                 let ev = &evenements::EVENTS[i];
                 let when = if start <= today { "en cours".to_string() } else { format!("dans {} jours", start - today) };
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.radio(pick == i, RichText::new(ev.name).strong()).clicked() {
                         self.event_pick = Some(i);
                     }
@@ -2080,7 +2088,7 @@ impl App {
             ui.label(RichText::new(format!("Idée de base : {}. Ajoute la tienne (facultatif) :", evenements::EVENTS[pick].idea)).color(MUTED));
             ui.add(egui::TextEdit::singleline(&mut self.event_extra).desired_width(f32::INFINITY));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(!self.event_busy, |ui| primary_button(ui, "Préparer l'événement")).inner.clicked() {
                     self.start_event(pick);
                 }
@@ -2130,7 +2138,7 @@ impl App {
         card(ui, |ui| {
             egui::Grid::new("part").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new("Nom").color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.part_name).desired_width(240.0));
+                ui.add(egui::TextEdit::singleline(&mut self.part_name).desired_width(fit(ui, 240.0)));
                 ui.end_row();
                 ui.label(RichText::new("Couleur").color(MUTED));
                 ui.color_edit_button_rgb(&mut self.color);
@@ -2165,7 +2173,7 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if primary_button(ui, "Exécuter dans Studio").clicked() {
                     let code = undoable(&self.code);
                     self.studio_do("exécuter le code".into(), move |m| m.run_luau(&code));
@@ -2180,7 +2188,7 @@ impl App {
     /// Tous les jeux sur une page : avancement, stats publiques et ce qui reste à faire.
     fn page_dashboard(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Tableau de bord", "Tous tes jeux d'un coup d'œil : avancement, visites et ce qui reste à faire.");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if secondary_button(ui, "Actualiser les stats").clicked() {
                 self.refresh_all_stats();
             }
@@ -2201,7 +2209,8 @@ impl App {
         );
         ui.add_space(8.0);
         let mut open = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // Tableau large : défile aussi de côté si la fenêtre est étroite.
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("dashboard").striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
                 for h in ["Jeu", "Avancement", "Visites", "En ligne", "Favoris", "Reste à faire", "Dernier travail", ""] {
                     ui.label(RichText::new(h).strong().color(MUTED));
@@ -2210,8 +2219,8 @@ impl App {
                 for (i, p) in self.saved.projects.iter().enumerate() {
                     let name = if self.saved.current == i { format!("★ {}", p.name) } else { p.name.clone() };
                     ui.label(RichText::new(name).strong());
-                    ui.horizontal(|ui| {
-                        ui.add(egui::ProgressBar::new(p.progress()).desired_width(110.0).fill(VIOLET));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::ProgressBar::new(p.progress()).desired_width(fit(ui, 110.0)).fill(VIOLET));
                         ui.label(format!("{:.0} %", p.progress() * 100.0));
                     });
                     match stats[i] {
@@ -2256,8 +2265,8 @@ impl App {
         };
         let busy = self.agents_busy;
         let mut save = false;
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.version_label).desired_width(320.0).hint_text("Nom de la version (ex. « avant la boutique »)"));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.version_label).desired_width(fit(ui, 320.0)).hint_text("Nom de la version (ex. « avant la boutique »)"));
             if ui.add_enabled(!busy, egui::Button::new("Enregistrer une version")).clicked() {
                 save = true;
             }
@@ -2271,7 +2280,7 @@ impl App {
                 ui.label(RichText::new("Pas encore de version : elles arrivent avec le travail des agents.").color(MUTED));
             }
             for (v, available) in &timeline {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     theme::dot(ui, if *available { VIOLET } else { MUTED });
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&v.label).strong());
@@ -2352,7 +2361,7 @@ impl App {
             card(ui, |ui| {
                 ui.label(RichText::new("🛡 Agent Sécurité").strong().size(16.0));
                 ui.label(RichText::new("RemoteEvent non vérifiés, argent modifiable par le client, backdoors des modèles gratuits (require, loadstring).").color(MUTED));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!self.security_busy, egui::Button::new("Analyser les scripts")).clicked() {
                         self.security_busy = true;
                         let tx = tx.clone();
@@ -2411,7 +2420,7 @@ impl App {
             card(ui, |ui| {
                 ui.label(RichText::new("⚡ Agent Performance").strong().size(16.0));
                 ui.label(RichText::new("Compte pièces, scripts, lumières et effets, mesure la mémoire de Studio, et allège la map.").color(MUTED));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!self.perf_busy, egui::Button::new("Mesurer")).clicked() {
                         self.perf_busy = true;
                         let tx = tx.clone();
@@ -2604,7 +2613,7 @@ fn stats_row(ui: &mut egui::Ui, s: &GameStats) {
             });
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("« {} » · créé le {}", s.name, s.created)).color(MUTED).small());
         ui.hyperlink_to("Ouvrir sur Roblox", format!("https://www.roblox.com/games/{}", s.place_id));
     });
@@ -2629,7 +2638,7 @@ fn quota_gauge(ui: &mut egui::Ui, url: &str) {
     if let Some(f) = q.fraction() {
         let color = if f < 0.1 { RED } else if f < 0.3 { YELLOW } else { GREEN };
         let text = format!("{} / {}", q.remaining.unwrap_or(0), q.limit.unwrap_or(0));
-        ui.add(egui::ProgressBar::new(f).desired_width(120.0).fill(color).text(text))
+        ui.add(egui::ProgressBar::new(f).desired_width(fit(ui, 120.0)).fill(color).text(text))
             .on_hover_text("Requêtes restantes aujourd'hui");
     } else {
         ui.label(RichText::new(format!("{} appel(s) aujourd'hui", q.used_today)).color(MUTED).small());
@@ -2640,6 +2649,11 @@ fn quota_gauge(ui: &mut egui::Ui, url: &str) {
         // Le décompte doit bouger même sans autre événement.
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     }
+}
+
+/// Largeur voulue d'un champ, sans dépasser la place disponible (fenêtre étroite).
+fn fit(ui: &egui::Ui, want: f32) -> f32 {
+    want.min(ui.available_width() - 8.0).max(60.0)
 }
 
 fn first_is_pollinations(cfg: &ai::AiConfig) -> bool {
@@ -2656,7 +2670,7 @@ fn plugins_dir() -> Option<std::path::PathBuf> {
 }
 
 fn vec3_edit(ui: &mut egui::Ui, v: &mut [f32; 3]) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (axis, val) in ["X", "Y", "Z"].iter().zip(v.iter_mut()) {
             ui.label(RichText::new(*axis).color(BLUE).strong());
             ui.add(egui::DragValue::new(val).speed(0.5).min_decimals(1));
@@ -2674,14 +2688,16 @@ impl eframe::App for App {
             self.handle(m);
         }
 
+        // Fenêtre étroite : menu plus étroit pour laisser la place à la page.
+        let narrow = ctx.screen_rect().width() < 1000.0;
         egui::SidePanel::left("nav")
-            .exact_width(220.0)
+            .exact_width(if narrow { 180.0 } else { 220.0 })
             .resizable(false)
             .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::symmetric(14.0, 0.0)))
             .show(ctx, |ui| self.sidebar(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(32.0, 0.0)))
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(if narrow { 16.0 } else { 32.0 }, 0.0)))
             .show(ctx, |ui| {
                 // Liseré dégradé violet → bleu en haut de la fenêtre.
                 let top = ui.max_rect();
@@ -2693,21 +2709,25 @@ impl eframe::App for App {
                     self.refresh_all_stats();
                 }
                 self.update_banner(ui);
+                // Pages sans défilement à elles : on les fait défiler si la fenêtre est trop basse.
+                let scroll = |ui: &mut egui::Ui, f: &mut dyn FnMut(&mut egui::Ui)| {
+                    egui::ScrollArea::vertical().id_salt("page").auto_shrink([false, false]).show(ui, |ui| f(ui));
+                };
                 match self.page {
                     Page::Project => self.page_project(ui),
-                    Page::Agents => self.page_agents(ui),
-                    Page::Models => self.page_models(ui),
-                    Page::Translate => self.page_translate(ui),
-                    Page::Events => self.page_events(ui),
-                    Page::Build => self.page_build(ui),
-                    Page::Code => self.page_code(ui),
+                    Page::Agents => scroll(ui, &mut |ui| self.page_agents(ui)),
+                    Page::Models => scroll(ui, &mut |ui| self.page_models(ui)),
+                    Page::Translate => scroll(ui, &mut |ui| self.page_translate(ui)),
+                    Page::Events => scroll(ui, &mut |ui| self.page_events(ui)),
+                    Page::Build => scroll(ui, &mut |ui| self.page_build(ui)),
+                    Page::Code => scroll(ui, &mut |ui| self.page_code(ui)),
                     Page::Catalog => self.page_catalog(ui),
                     Page::Games => self.page_games(ui),
                     Page::Dashboard => self.page_dashboard(ui),
                     Page::History => self.page_history(ui),
                     Page::Check => self.page_check(ui),
                     Page::Publish => self.page_publish(ui),
-                    Page::Library => self.page_library(ui),
+                    Page::Library => scroll(ui, &mut |ui| self.page_library(ui)),
                     Page::Settings => self.page_settings(ui),
                     Page::Log => self.page_log(ui),
                 }
