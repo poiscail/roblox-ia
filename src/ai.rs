@@ -104,7 +104,7 @@ pub struct Agent {
 
 /// Dans l'ordre de passage : chacun voit ce que les précédents ont créé (noms, RemoteEvent, leaderstats).
 /// Règles des nouveaux agents (Données, Économie) reprises d'agency-agents (MIT, msitarzewski/agency-agents).
-pub const AGENTS: [Agent; 8] = [
+pub const AGENTS: [Agent; 9] = [
     Agent {
         name: "Assets",
         key: "assets",
@@ -783,7 +783,7 @@ mod tests {
     fn chef_reply_is_parsed() {
         let r = parse_chef("ok {\"reponse\": \"Je m'en occupe\", \"map\": \"\", \"ui\": \"un chrono\", \"scripts\": \" \", \"decision\": \"Chrono en haut\"}");
         assert_eq!(r.reply, "Je m'en occupe");
-        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "un chrono", ""]);
+        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "", "un chrono", ""]);
         assert_eq!((r.model3d.as_str(), r.decision.as_str()), ("", "Chrono en haut"));
         // Réponse sans JSON : le chef parle simplement.
         let r = parse_chef("Bonne idée, garde 10 niveaux.");
