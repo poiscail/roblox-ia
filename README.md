@@ -7,6 +7,7 @@ Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directe
 - **Mes jeux** : avancement de chaque jeu (Map, Interface, Scripts, Tests, Publication, coché automatiquement par les agents) et stats Roblox une fois publié (visites, joueurs en ligne, favoris, j'aime). Le bouton « Conseils d'équilibrage » demande à l'agent Équilibrage des réglages chiffrés (difficulté, prix, récompenses) tirés de ces stats ; « Donner aux agents » en fait une demande pour les agents.
 - **Studio** : tout passe par le serveur MCP officiel de Studio (agents, catalogue, pages Construire et Code, voyant de connexion), avec test automatique du jeu : l'agent lit les erreurs de la console et corrige. Plus besoin de plugin.
 - **Agent Testeur** : une fois les agents finis, il lance le jeu, fait marcher et sauter le personnage sur la map, lit la console, vérifie le sol sous le point d'apparition et l'interface, capture l'écran (`%APPDATA%\RobloxIA\tests\capture.png`), puis renvoie chaque bug à l'agent qui a écrit le code fautif. 3 corrections au plus ; s'il réussit, l'étape « Tests » est cochée. Idées reprises de [BloxForge](https://github.com/princeofscale/bloxforge) (MIT).
+- **Bibliothèque** : sélectionne des objets dans Studio (script, interface, modèle) et garde-les ; un clic les remet dans un autre jeu, au même endroit (Workspace, StarterGui…). Fichiers `.rbxm` dans `%APPDATA%\RobloxIA\bibliotheque`, glissables aussi à la main dans Studio.
 - **Doc Roblox** : chaque agent reçoit les extraits utiles de la doc officielle pour IA (best-practices.json, index de l'API), gardée en cache dans `%LOCALAPPDATA%\RobloxIA\docs`.
 - **Réglages** : l'IA utilisée. Pollinations par défaut (gratuit, sans clé) ; Groq ou Gemini (clé gratuite) ; Ollama (local).
 
@@ -77,6 +78,7 @@ Page « Événements » : choisis Nouvel An, Saint-Valentin, Pâques, Été, Hal
 - `src/traduction.rs` : agent Traduction (LocalizationTable + description).
 - `src/evenements.rs` : agent Événements (calendrier, script qui allume l'événement aux bonnes dates).
 - `src/testeur.rs` : agent Testeur (joue au jeu par MCP, renvoie les bugs aux agents).
+- `src/bibliotheque.rs` : bibliothèque perso (SerializationService de Studio, format .rbxm).
 - `src/roblox.rs` : API publiques Roblox (Creator Store, stats des jeux).
 - `src/equilibrage.rs` : agent Équilibrage (stats → réglages proposés).
 - `src/mcp.rs` : client du serveur MCP officiel de Studio (crate `rmcp`) ; `tests/fake_studio_mcp.py` : faux Studio pour les tests.

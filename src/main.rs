@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod bibliotheque;
 mod docs;
 mod gameplan;
 mod evenements;
@@ -88,6 +89,9 @@ pub enum Msg {
     Balance(usize, String, Result<Vec<String>, String>),
     /// (position du projet, son nom, ID de la sauvegarde remise, résultat).
     Restored(usize, String, String, Result<String, String>),
+    /// Morceau gardé (ou erreur) / résultat d'une insertion depuis la bibliothèque.
+    Saved(Result<bibliotheque::Piece, String>),
+    Inserted(Result<String, String>),
 }
 
 /// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
@@ -106,6 +110,7 @@ enum Page {
     Catalog,
     Games,
     Publish,
+    Library,
     Settings,
     Log,
 }
@@ -171,6 +176,10 @@ struct App {
     /// Images de référence en cours d'analyse.
     refs_busy: usize,
     balance_busy: bool,
+    // Bibliothèque
+    piece_name: String,
+    library_filter: String,
+    library_busy: bool,
 }
 
 impl App {
@@ -232,6 +241,9 @@ impl App {
             translate_busy: false,
             refs_busy: 0,
             balance_busy: false,
+            piece_name: String::new(),
+            library_filter: String::new(),
+            library_busy: false,
         };
         app.refresh_all_stats();
         app
@@ -321,6 +333,24 @@ impl App {
                 match r {
                     Ok(s) => self.info(s),
                     Err(e) => self.log.push((false, e)),
+                }
+            }
+            Msg::Saved(r) => {
+                self.library_busy = false;
+                match r {
+                    Ok(p) => {
+                        self.info(format!("Gardé dans la bibliothèque : {} ({})", p.name, p.kind));
+                        self.piece_name.clear();
+                        self.saved.library.insert(0, p);
+                    }
+                    Err(e) => self.log.push((false, format!("Bibliothèque : {e}"))),
+                }
+            }
+            Msg::Inserted(r) => {
+                self.library_busy = false;
+                match r {
+                    Ok(s) => self.info(format!("Bibliothèque : {s}")),
+                    Err(e) => self.log.push((false, format!("Bibliothèque : {e}"))),
                 }
             }
             Msg::Tree(i, name, r) => {
@@ -533,6 +563,7 @@ impl App {
             (Page::Catalog, "🛒", "Catalogue"),
             (Page::Games, "📊", "Mes jeux"),
             (Page::Publish, "🚀", "Publier"),
+            (Page::Library, "📚", "Bibliothèque"),
             (Page::Build, "⬛", "Construire"),
             (Page::Code, "⌨", "Code Luau"),
             (Page::Settings, "⚙", "Réglages"),
@@ -1398,6 +1429,88 @@ impl App {
         }
     }
 
+    fn page_library(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Bibliothèque", "Garde les meilleurs morceaux d'un jeu (scripts, interface, modèles 3D) pour les remettre dans le suivant.");
+        let studio = mcp::bat_path().is_some();
+        let busy = self.library_busy;
+        card(ui, |ui| {
+            ui.label("Sélectionne un ou plusieurs objets dans Studio, donne un nom, puis garde-les.");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.piece_name).hint_text("Nom (ex. Boutique, Chrono, Checkpoint)").desired_width(320.0));
+                if ui.add_enabled_ui(studio && !busy, |ui| primary_button(ui, "Garder la sélection")).inner.clicked() {
+                    self.library_busy = true;
+                    let from = self.saved.projects.get(self.saved.current).map(|p| p.name.clone()).unwrap_or_default();
+                    let (name, tx) = (self.piece_name.clone(), self.tx.clone());
+                    std::thread::spawn(move || {
+                        let r = connect_studio(&tx).ok_or("Studio n'est pas connecté".to_string()).and_then(|m| bibliotheque::save_selection(&m, &name, &from));
+                        let _ = tx.send(Msg::Saved(r));
+                    });
+                }
+                if secondary_button(ui, "Ouvrir le dossier").clicked() {
+                    if let Some(d) = bibliotheque::dir() {
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = std::process::Command::new("explorer").arg(d).spawn();
+                    }
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+            if !studio {
+                ui.label(RichText::new("Studio n'est pas connecté.").color(YELLOW).small());
+            }
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label("Filtrer :");
+            for k in ["", "Script", "Interface", "Modèle"] {
+                let label = if k.is_empty() { "Tout" } else { k };
+                if ui.selectable_label(self.library_filter == k, label).clicked() {
+                    self.library_filter = k.into();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if self.saved.library.is_empty() {
+            ui.label(RichText::new("Rien de gardé pour l'instant.").color(MUTED));
+            return;
+        }
+        let (mut insert, mut delete) = (None, None);
+        for (i, p) in self.saved.library.iter().enumerate().filter(|(_, p)| self.library_filter.is_empty() || p.kind == self.library_filter) {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&p.name).strong());
+                        ui.label(RichText::new(format!("{} · va dans {} · de « {} » · {}", p.kind, p.service, p.from, p.date)).color(MUTED).small());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, "Supprimer").clicked() {
+                            delete = Some(i);
+                        }
+                        if ui.add_enabled_ui(studio && !busy, |ui| primary_button(ui, "Mettre dans le jeu")).inner.clicked() {
+                            insert = Some(i);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(p) = insert.map(|i| self.saved.library[i].clone()) {
+            self.library_busy = true;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let r = connect_studio(&tx).ok_or("Studio n'est pas connecté".to_string()).and_then(|m| bibliotheque::insert(&m, &p));
+                let _ = tx.send(Msg::Inserted(r));
+            });
+        }
+        if let Some(i) = delete {
+            let p = self.saved.library.remove(i);
+            bibliotheque::delete(&p);
+            self.info(format!("Supprimé de la bibliothèque : {}", p.name));
+        }
+    }
+
     fn page_models(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Modèles 3D", "Décris un objet : l'IA le modélise avec Sculta, tu l'importes dans Studio.");
         card(ui, |ui| {
@@ -1847,6 +1960,7 @@ impl eframe::App for App {
                     Page::Catalog => self.page_catalog(ui),
                     Page::Games => self.page_games(ui),
                     Page::Publish => self.page_publish(ui),
+                    Page::Library => self.page_library(ui),
                     Page::Settings => self.page_settings(ui),
                     Page::Log => self.page_log(ui),
                 }
