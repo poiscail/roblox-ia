@@ -39,6 +39,15 @@ def call(name, a):
     if a.get("studio_id") != STUDIO:
         return text("studio_id manquant", True)
     if name == "execute_luau":
+        # Réponses bizarres de Studio, pour les tests.
+        if "VIDE" in a["code"]:
+            return {"content": []}
+        if "IMAGE" in a["code"]:
+            return {"content": [{"type": "image", "data": "", "mimeType": "image/png"}]}
+        if "CASSE" in a["code"]:
+            return {"pas_de_content": 1}
+        if "QUITTE" in a["code"]:
+            sys.exit(0)
         if "CRASH" in a["code"]:
             return text("Script:1: attempt to call a nil value", True)
         return text(f"exécuté en {a['datamodel_type']} sur {STUDIO} : {a['code'][:40]}")

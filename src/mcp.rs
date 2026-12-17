@@ -288,4 +288,17 @@ pub mod tests {
         assert!(m.run_luau("CRASH").is_err());
         assert_eq!(m.insert_asset(42).unwrap(), "modèle 42 inséré");
     }
+
+    /// Studio qui répond n'importe quoi ou s'arrête en plein appel : une erreur ou un texte vide, jamais de plantage.
+    #[test]
+    fn weird_studio_answers() {
+        let m = fake();
+        assert_eq!(m.run_luau("return 'VIDE'").unwrap(), "");
+        assert_eq!(m.run_luau("return 'IMAGE'").unwrap(), "");
+        let _ = m.run_luau("return 'CASSE'");
+        assert!(m.run_luau("return 'QUITTE'").is_err());
+        assert!(m.run_luau("return 'ok'").is_err(), "Studio fermé : erreur, pas d'attente infinie");
+        assert!(console_errors("").is_empty());
+        assert_eq!(console_errors(&"Error x\n".repeat(50)).len(), 10);
+    }
 }

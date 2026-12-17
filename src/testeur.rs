@@ -115,6 +115,94 @@ pub fn run(cfg: &AiConfig, request: &str, works: &mut [Work], mcp: &Mcp, tx: &Se
     me
 }
 
+const REPRO: &str = "Tu es l'agent TESTEUR d'un jeu Roblox. Le créateur décrit un bug. Écris un script Luau exécuté \
+    côté serveur PENDANT une partie dans Studio (un joueur est déjà là) qui vérifie si ce bug existe : regarde les objets, \
+    fais bouger le personnage (Humanoid:MoveTo, Jump), lis les leaderstats, attends un peu avec task.wait si besoin (10 s au plus). \
+    Pour chaque problème vu, ajoute une ligne « PROBLEME: … » qui nomme l'objet fautif par son chemin complet \
+    (GetFullName) ; pour le reste, « INFO: … ». Termine par return table.concat(lignes, \"\\n\"). 60 lignes au plus. \
+    Réponds UNIQUEMENT avec un bloc ```lua.";
+
+/// Mode « corriger ce bug » : le Testeur écrit un test qui reproduit le bug décrit, le lance dans Studio,
+/// renvoie le bug à l'agent fautif, puis relance le test pour vérifier (3 corrections au plus).
+/// `works` : les travaux du jeu (mémoire du projet). Renvoie les travaux corrigés puis celui du Testeur.
+pub fn fix_bug(cfg: &AiConfig, context: &str, bug: &str, mut works: Vec<Work>, mcp: &Mcp, tx: &Sender<Msg>) -> Vec<Work> {
+    let log = |ok: bool, s: String| {
+        let _ = tx.send(Msg::Log(ok, s));
+    };
+    let request = format!("{context}\nBug signalé par le créateur : {bug}");
+    let mut me = Work { agent: "Testeur".into(), task: format!("Corriger ce bug : {bug}"), ..Default::default() };
+    log(true, "Testeur : écrit un test qui reproduit le bug".into());
+    let repro = match ai::chat(cfg, &[ai::msg("system", REPRO), ai::msg("user", &request)]).map(|t| ai::extract_code(&t)) {
+        Ok(c) if ai::check_syntax(&c).is_ok() => c,
+        Ok(_) => {
+            log(false, "Testeur : test illisible, je prends le test de jeu standard".into());
+            PLAY_LUAU.to_string()
+        }
+        Err(e) => {
+            me.summary = format!("Test impossible à écrire : {e}");
+            return vec![me];
+        }
+    };
+    me.code = repro.clone();
+    // Copie de la place avant les corrections : « Annuler » sur ce travail du Testeur les défait.
+    me.backup = crate::sauvegarde::snapshot(mcp).unwrap_or_default();
+    let mut fixed: Vec<usize> = vec![];
+    for round in 0..=MAX_FIXES {
+        let t = match mcp.playtest(WARMUP_SECS, &repro) {
+            Ok(t) => t,
+            Err(e) => {
+                me.summary = format!("Test impossible : {e}");
+                break;
+            }
+        };
+        let found = problems(&t);
+        if found.is_empty() {
+            if round == 0 {
+                // Pas vu par le test (bug visuel, rare…) : on le confie quand même à l'agent, sans pouvoir vérifier.
+                log(false, "Testeur : bug pas reproduit, je le confie quand même à l'agent concerné".into());
+                let i = target(bug, &mut works);
+                fix(cfg, &request, &mut works[i], &[bug.to_string()], mcp, tx);
+                fixed.push(i);
+                me.summary = "Bug pas reproduit par le test : corrigé sans vérification".into();
+            } else {
+                log(true, "Testeur : le bug a disparu".into());
+                me.summary = format!("Bug reproduit puis corrigé en {round} tour(s)");
+                me.applied = true;
+            }
+            break;
+        }
+        log(false, format!("Testeur : reproduit : {}", found.join(" | ")));
+        me.summary = format!("Bug encore là : {}", found.join(" | "));
+        if round == MAX_FIXES {
+            break;
+        }
+        let i = target(&format!("{bug} {}", found.join(" ")), &mut works);
+        let mut bugs = vec![bug.to_string()];
+        bugs.extend(found);
+        fix(cfg, &request, &mut works[i], &bugs, mcp, tx);
+        fixed.push(i);
+    }
+    me.date = crate::projects::now();
+    fixed.sort();
+    fixed.dedup();
+    let mut out: Vec<Work> = fixed
+        .into_iter()
+        .map(|i| Work { task: format!("Corriger : {bug}"), date: me.date.clone(), backup: String::new(), ..works[i].clone() })
+        .collect();
+    out.push(me);
+    out
+}
+
+/// L'agent à qui confier le bug ; s'il n'a encore rien fait dans ce jeu, l'agent Scripts part de zéro.
+fn target(text: &str, works: &mut Vec<Work>) -> usize {
+    works.retain(|w| AGENTS.iter().any(|a| a.name == w.agent));
+    if works.iter().any(|w| w.applied) {
+        return owner(text, works);
+    }
+    works.push(Work { agent: "Scripts".into(), task: "Corriger un bug".into(), ..Default::default() });
+    works.len() - 1
+}
+
 /// Bugs vus pendant la partie : erreurs de la console et lignes PROBLEME du script de jeu.
 fn problems(t: &crate::mcp::Playtest) -> Vec<String> {
     let mut list = t.errors.clone();
@@ -165,9 +253,10 @@ fn fix(cfg: &AiConfig, request: &str, work: &mut Work, bugs: &[String], mcp: &Mc
         Ok((code, out)) => {
             let _ = tx.send(Msg::Agent(slot, "Terminé".into()));
             let _ = tx.send(Msg::Log(true, format!("{} : bug corrigé : {out}", agent.name)));
-            (work.code, work.summary) = (code, out);
+            (work.code, work.summary, work.applied) = (code, out, true);
         }
         Err(e) => {
+            ai::uncache(cfg, &messages);
             let _ = tx.send(Msg::Agent(slot, "Échec".into()));
             let _ = tx.send(Msg::Log(false, format!("{} : correction ratée : {e}", agent.name)));
         }
@@ -209,5 +298,24 @@ mod tests {
     fn play_script_is_valid_luau() {
         ai::check_syntax(PLAY_LUAU).unwrap();
         assert!(ai::lint(PLAY_LUAU).is_empty(), "{:?}", ai::lint(PLAY_LUAU));
+    }
+
+    #[test]
+    fn bug_target_without_works() {
+        let mut works = vec![];
+        let i = target("le bouton ne marche pas", &mut works);
+        assert_eq!(works[i].agent, "Scripts");
+        // Travaux d'agents inconnus (Testeur, Modèles 3D) ignorés.
+        let mut works = vec![work("Testeur", "x"), work("Interface", r#"g.Name = "UI_IA""#)];
+        let i = target("UI_IA ne s'affiche pas", &mut works);
+        assert_eq!(works[i].agent, "Interface");
+    }
+
+    #[test]
+    fn repro_prompt_and_weird_play_output() {
+        let t = crate::mcp::Playtest { errors: vec![], play: "PROBLEME:\r\nINFO: x\nPROBLEME: porte bloquée\n\n".into(), capture: None };
+        let p = problems(&t);
+        assert!(p.iter().any(|l| l == "porte bloquée"), "{p:?}");
+        assert!(problems(&crate::mcp::Playtest::default()).is_empty());
     }
 }

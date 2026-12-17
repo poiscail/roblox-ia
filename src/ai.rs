@@ -1,5 +1,5 @@
-//! Agents IA : un chef découpe la demande, puis un agent par domaine (assets, map, données, économie,
-//! scripts, interface, son)
+//! Agents IA : un chef découpe la demande, puis un agent par domaine (terrain, assets, map, lumière, données,
+//! économie, quêtes, multijoueur, scripts, PNJ, interface, tutoriel, son)
 //! écrit du Luau qui part directement dans Studio. En cas d'erreur, l'agent corrige une fois.
 //!
 //! Toute IA au format OpenAI (`/chat/completions`) marche : Pollinations (gratuit sans clé),
@@ -104,7 +104,7 @@ pub struct Agent {
 
 /// Dans l'ordre de passage : chacun voit ce que les précédents ont créé (noms, RemoteEvent, leaderstats).
 /// Règles des nouveaux agents (Données, Économie) reprises d'agency-agents (MIT, msitarzewski/agency-agents).
-pub const AGENTS: [Agent; 12] = [
+pub const AGENTS: [Agent; 13] = [
     // Outil Terrain intégré de Studio (API Terrain : FillBlock, FillBall, FillCylinder, FillWedge, Air pour creuser).
     Agent {
         name: "Terrain",
@@ -190,6 +190,26 @@ pub const AGENTS: [Agent; 12] = [
                  Robux : constantes GAME_PASS_ID et PRODUIT_ID en haut, à 0 par défaut (le créateur les remplira) et ignorées \
                  si 0 ; game pass vérifié avec pcall(MarketplaceService.UserOwnsGamePassAsync, …) ; \
                  produits via MarketplaceService.ProcessReceipt qui renvoie PurchaseGranted seulement une fois l'objet donné.",
+    },
+    Agent {
+        name: "Quêtes",
+        key: "quetes",
+        role: "Badges, récompenses quotidiennes, missions",
+        step: 2,
+        classes: &["BadgeService", "DataStoreService", "Players", "RemoteEvent", "ReplicatedStorage", "Script"],
+        prompt: "Tu es l'agent QUÊTES ET SUCCÈS. Tu fais revenir les joueurs. Crée un Script « Quetes_IA » dans \
+                 ServerScriptService et un Folder « Quetes_IA » dans ReplicatedStorage avec un RemoteEvent « Progression » \
+                 (remplace-les s'ils existent). En haut du script : une table BADGES (nom → ID, à 0 par défaut : le créateur \
+                 créera les badges sur Roblox et remplira les ID ; un ID à 0 est ignoré), une table MISSIONS (3 à 5 missions \
+                 simples : id, texte, objectif, récompense) et RECOMPENSE_JOUR (montant). \
+                 Récompense quotidienne : DataStore « Quetes_v1 », clé « Joueur_ » .. UserId, garde le dernier os.time() \
+                 réclamé et la série de jours ; donne la récompense si 20 h sont passées, remet la série à 1 après 48 h. \
+                 Missions : progression gardée dans le même DataStore, avancée par une fonction Avancer(joueur, id, n) que \
+                 les autres scripts appellent via un BindableEvent « Avancer » dans le Folder ; à la fin d'une mission, \
+                 donne la récompense dans les leaderstats (la monnaie de l'agent Données ou Économie) et le badge s'il y en a un. \
+                 Badges : pcall(BadgeService.AwardBadge, BadgeService, userId, id) seulement si l'ID n'est pas 0, \
+                 après pcall(BadgeService.UserHasBadgeAsync, …). Envoie l'état au client par Progression:FireClient \
+                 (missions, série) pour que l'agent Interface l'affiche. Chaque appel DataStore dans pcall, tout côté serveur.",
     },
     Agent {
         name: "Multijoueur",
@@ -334,7 +354,45 @@ fn chef_prompt(p: &str) -> String {
 
 /// Un appel à l'IA : renvoie le texte de la réponse.
 /// Les offres gratuites limitent le rythme (Pollinations : 1 réponse / 45 s) : on attend et on réessaie.
+/// Même modèle et mêmes messages = même réponse, sans rappeler l'IA (économise le quota gratuit).
 pub fn chat(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
+    let key = cache_key(cfg, messages);
+    if let Some(t) = cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return Ok(t);
+    }
+    let r = chat_uncached(cfg, messages);
+    if let (Ok(t), Ok(mut c)) = (&r, cache().lock()) {
+        if c.len() >= CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, t.clone());
+    }
+    r
+}
+
+/// Réponses gardées pendant que l'appli tourne (vidé quand il est plein).
+const CACHE_MAX: usize = 300;
+
+fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Oublie une réponse qui s'est révélée mauvaise : la redemande ira jusqu'à l'IA.
+pub fn uncache(cfg: &AiConfig, messages: &[Value]) {
+    if let Ok(mut c) = cache().lock() {
+        c.remove(&cache_key(cfg, messages));
+    }
+}
+
+fn cache_key(cfg: &AiConfig, messages: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&cfg.url, &cfg.model, serde_json::to_string(messages).unwrap_or_default()).hash(&mut h);
+    h.finish()
+}
+
+fn chat_uncached(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     let list = candidates(cfg);
     let mut errors = vec![];
     for (i, c) in list.iter().enumerate() {
@@ -580,6 +638,15 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
         let _ = tx.send(Msg::Agent(i, s.to_string()));
     };
 
+    // Agents indépendants des autres : leur premier code est demandé à l'IA tout de suite, en parallèle.
+    // L'envoi à Studio reste dans l'ordre (une seule place, une sauvegarde par agent).
+    let mut early: BTreeMap<usize, std::thread::JoinHandle<Result<String, String>>> = BTreeMap::new();
+    for (i, (agent, task)) in AGENTS.iter().zip(&tasks).enumerate() {
+        if PARALLEL.contains(&agent.key) && !task.is_empty() {
+            let (cfg, m) = (cfg.clone(), first_messages(agent, &request, task, &[]));
+            early.insert(i, std::thread::spawn(move || chat(&cfg, &m)));
+        }
+    }
     // Ce que les agents précédents ont créé, pour que les noms restent cohérents (ex. leaderstats, RemoteEvent).
     let mut done: Vec<String> = vec![];
     let mut works = vec![];
@@ -613,14 +680,16 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
             Ok(id) => work.backup = id,
             Err(e) => log(false, format!("{} : sauvegarde impossible ({e}), ce travail ne pourra pas être annulé", agent.name)),
         }
-        // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
-        let system = system_prompt(agent, &request, &task);
-        let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
-        let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))];
+        let mut first = early.remove(&i);
+        let mut messages = first_messages(agent, &request, &task, if first.is_some() { &[] } else { &done });
 
         for attempt in 1..=MAX_TRIES {
             state(slot, if attempt == 1 { "Écrit le code…" } else { "Corrige son code…" });
-            let code = match chat(&cfg, &messages) {
+            let reply = match first.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err("l'agent s'est arrêté".into())),
+                None => chat(&cfg, &messages),
+            };
+            let code = match reply {
                 Ok(t) => extract_code(&t),
                 Err(e) => {
                     state(slot, "Échec");
@@ -657,6 +726,7 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
                     }
                 }
             };
+            uncache(&cfg, &messages);
             log(false, format!("{} (essai {attempt}) : {problem}", agent.name));
             work.summary = problem.clone();
             if attempt == MAX_TRIES {
@@ -677,6 +747,16 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
     log(true, "Agents : travail terminé".into());
     let _ = tx.send(Msg::PipelineEnd);
     works
+}
+
+/// Agents qui ne dépendent pas des autres : leur code est écrit en parallèle (voir build).
+const PARALLEL: [&str; 3] = ["terrain", "lumiere", "son"];
+
+/// Consignes et tâche d'un agent ; `done` = ce que les agents précédents ont créé.
+/// Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
+fn first_messages(agent: &Agent, request: &str, task: &str, done: &[String]) -> Vec<Value> {
+    let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
+    vec![msg("system", &system_prompt(agent, request, task)), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))]
 }
 
 const CHEF_CHAT: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox et tu discutes avec son créateur. \
@@ -834,7 +914,7 @@ mod tests {
     #[test]
     fn plan_is_parsed() {
         let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"multijoueur\": \"2 équipes\", \"scripts\": \"des pièces\"} ok").unwrap();
-        assert_eq!(p, vec!["", "", "une île", "", "", "", "2 équipes", "des pièces", "", "", "", ""]);
+        assert_eq!(p, vec!["", "", "une île", "", "", "", "", "2 équipes", "des pièces", "", "", "", ""]);
         assert!(parse_plan("pas de json").is_err());
     }
 
@@ -852,7 +932,7 @@ mod tests {
     fn chef_reply_is_parsed() {
         let r = parse_chef("ok {\"reponse\": \"Je m'en occupe\", \"map\": \"\", \"ui\": \"un chrono\", \"scripts\": \" \", \"decision\": \"Chrono en haut\"}");
         assert_eq!(r.reply, "Je m'en occupe");
-        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "", "", "", "un chrono", "", ""]);
+        assert_eq!(r.tasks, vec!["", "", "", "", "", "", "", "", "", "", "un chrono", "", ""]);
         assert_eq!((r.model3d.as_str(), r.decision.as_str()), ("", "Chrono en haut"));
         // Réponse sans JSON : le chef parle simplement.
         let r = parse_chef("Bonne idée, garde 10 niveaux.");
@@ -965,5 +1045,76 @@ mod tests {
         let t = chat(&AiConfig::default(), &[msg("system", &chef_prompt(CHEF)), msg("user", "Un obby simple avec 3 niveaux")]).unwrap();
         let plan = parse_plan(&t).unwrap();
         assert!(plan.iter().any(|t| !t.is_empty()), "{t}");
+    }
+
+    /// Faux service d'IA qui répond `body` (avec le code HTTP `code`) et compte les appels.
+    fn fake_ai(port: u16, code: u16, body: &'static str) -> (AiConfig, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let server = tiny_http::Server::http(format!("127.0.0.1:{port}")).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(code));
+            }
+        });
+        (AiConfig { url: format!("http://127.0.0.1:{port}/v1/chat/completions"), model: "faux".into(), ..AiConfig::default() }, calls)
+    }
+
+    #[test]
+    fn weird_ai_answers_are_errors() {
+        for (port, code, body) in [
+            (34981, 200, "<html>maintenance</html>"),
+            (34982, 200, "{}"),
+            (34983, 200, r#"{"choices": []}"#),
+            (34984, 200, r#"{"choices": [{"message": {"content": null}}]}"#),
+            (34985, 500, "panne"),
+            (34986, 200, ""),
+        ] {
+            let (cfg, _) = fake_ai(port, code, body);
+            assert!(chat_once(&cfg, &[msg("user", "x")]).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn same_question_uses_the_cache() {
+        let (cfg, calls) = fake_ai(34987, 200, r#"{"choices": [{"message": {"content": "OK"}}]}"#);
+        let q = [msg("user", "question en cache")];
+        assert_eq!(chat(&cfg, &q).unwrap(), "OK");
+        assert_eq!(chat(&cfg, &q).unwrap(), "OK");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "la 2e réponse vient du cache");
+        uncache(&cfg, &q);
+        chat(&cfg, &q).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "réponse oubliée : on redemande");
+        chat(&cfg, &[msg("user", "autre question")]).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn weird_texts_never_panic() {
+        for t in ["", "```", "``````", "```lua", "```lua\n", "pas de code", "{", "}{", "{\"map\": 3}", "é```lua\nprint(1)", "{\"reponse\": {\"a\": 1}}"] {
+            let _ = extract_code(t);
+            let _ = check_syntax(&extract_code(t));
+            let _ = lint(&extract_code(t));
+            let _ = looks_cut(t);
+            let r = parse_chef(t);
+            assert_eq!(r.tasks.len(), AGENTS.len(), "{t}");
+            if let Ok(p) = parse_plan(t) {
+                assert_eq!(p.len(), AGENTS.len(), "{t}");
+            }
+        }
+        assert!(parse_plan("").is_err());
+        assert!(parse_plan("{pas du json}").is_err());
+        // Valeurs qui ne sont pas du texte : tâches vides, pas d'erreur.
+        assert!(parse_plan(r#"{"map": 3, "ui": null, "son": ["x"]}"#).unwrap().iter().all(String::is_empty));
+        assert_eq!(extract_code("```lua\nprint(1)"), "print(1)", "bloc jamais fermé");
+    }
+
+    #[test]
+    fn parallel_agents_exist() {
+        for k in PARALLEL {
+            assert!(AGENTS.iter().any(|a| a.key == k), "{k}");
+        }
+        assert!(AGENTS.iter().any(|a| a.key == "quetes"));
     }
 }

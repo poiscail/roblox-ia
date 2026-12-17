@@ -17,7 +17,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Compiler Brickmind
-        run: cargo build --release
+        shell: pwsh
+        run: |
+          # Version connue de l'exe (src/maj.rs) : nom du tag sans « v »
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $env:BRICKMIND_VERSION = $env:GITHUB_REF_NAME.TrimStart("v") }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Trouver (ou installer) Inno Setup
         shell: pwsh

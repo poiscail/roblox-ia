@@ -9,6 +9,7 @@ mod evenements;
 mod equilibrage;
 mod monetisation;
 mod essai;
+mod maj;
 mod mcp;
 mod modeles3d;
 mod projects;
@@ -115,6 +116,10 @@ pub enum Msg {
     SecurityFixed(Vec<String>),
     /// Mesure de l'agent Performance.
     Perf(Result<performance::Mesure, String>),
+    /// Dernière version sur GitHub (None : l'appli est à jour).
+    Update(Result<Option<maj::Release>, String>),
+    /// Installateur lancé : l'appli se ferme pour le laisser faire.
+    UpdateStarted(Result<(), String>),
 }
 
 /// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
@@ -223,6 +228,15 @@ struct App {
     security_log: Vec<String>,
     perf: Option<Result<performance::Mesure, String>>,
     perf_busy: bool,
+    /// Mode « corriger ce bug » (page Projet).
+    bug_input: String,
+    /// Stats des jeux demandées au premier passage sur Mes jeux ou le Tableau de bord (démarrage plus rapide).
+    stats_loaded: bool,
+    /// Mise à jour trouvée sur GitHub, et vérification en cours.
+    update: Option<Result<Option<maj::Release>, String>>,
+    update_busy: bool,
+    /// L'installateur est lancé : fermer la fenêtre.
+    quit: bool,
 }
 
 impl App {
@@ -300,8 +314,16 @@ impl App {
             security_log: vec![],
             perf: None,
             perf_busy: false,
+            bug_input: String::new(),
+            stats_loaded: false,
+            update: None,
+            update_busy: false,
+            quit: false,
         };
-        app.refresh_all_stats();
+        // Vérifie les mises à jour en fond (dépôt privé : seulement si un jeton GitHub est rempli).
+        if !app.saved.github_token.trim().is_empty() {
+            app.check_update();
+        }
         app
     }
 
@@ -325,6 +347,22 @@ impl App {
                 }
             }
             Msg::PipelineEnd => self.agents_busy = false,
+            Msg::Update(r) => {
+                self.update_busy = false;
+                match &r {
+                    Ok(Some(rel)) => self.info(format!("Mise à jour disponible : version {}", rel.version)),
+                    Ok(None) => self.info(format!("L'appli est à jour (version {})", maj::VERSION)),
+                    Err(e) => self.log.push((false, format!("Mise à jour : {e}"))),
+                }
+                self.update = Some(r);
+            }
+            Msg::UpdateStarted(r) => {
+                self.update_busy = false;
+                match r {
+                    Ok(()) => self.quit = true,
+                    Err(e) => self.log.push((false, format!("Mise à jour : {e}"))),
+                }
+            }
             Msg::Essai(i, r) => {
                 self.essai_busy = r.is_ok() && i + 1 < essai::STEPS.len();
                 self.log.push((r.is_ok(), format!("Essai guidé, {} : {}", essai::STEPS[i].0, r.as_ref().unwrap_or_else(|e| e))));
@@ -909,6 +947,70 @@ impl App {
         });
     }
 
+    /// Mode « corriger ce bug » : le Testeur reproduit le bug dans Studio et le fait corriger (dans un thread).
+    fn fix_bug(&mut self) {
+        let bug = self.bug_input.trim().to_string();
+        let i = self.saved.current;
+        let Some(p) = self.saved.projects.get_mut(i) else { return };
+        if bug.is_empty() {
+            return;
+        }
+        self.bug_input.clear();
+        // Dernier travail réussi de chaque agent : c'est lui qu'on corrige.
+        let mut works: Vec<projects::Work> = vec![];
+        for w in p.work.iter().rev().filter(|w| w.applied && !w.undone) {
+            if !works.iter().any(|x| x.agent == w.agent) {
+                works.push(w.clone());
+            }
+        }
+        let (context, name) = (p.context(), p.name.clone());
+        p.add_chat("user", "", &format!("Bug à corriger : {bug}"));
+        self.agents_busy = true;
+        self.run_project = i;
+        let (cfg, tx) = (self.saved.ai.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let (reply, works) = match connect_studio(&tx) {
+                Some(m) if m.can_playtest() => ("Le Testeur a fini, voici ce qu'il a fait.".to_string(), testeur::fix_bug(&cfg, &context, &bug, works, &m, &tx)),
+                Some(_) => ("Ce Studio ne sait pas lancer de partie par MCP : impossible de reproduire le bug.".to_string(), vec![]),
+                None => ("Studio n'est pas connecté : ouvre la place puis renvoie le bug.".to_string(), vec![]),
+            };
+            let _ = tx.send(Msg::Chat(i, name, ai::Turn { reply, decision: String::new(), works }));
+        });
+    }
+
+    fn check_update(&mut self) {
+        self.update_busy = true;
+        let (token, tx) = (self.saved.github_token.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update(maj::latest(&token)));
+        });
+    }
+
+    /// Bandeau en haut de chaque page quand une nouvelle version est sortie.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(Ok(Some(rel))) = self.update.clone() else { return };
+        let mut install = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Nouvelle version {} disponible (tu as {}).", rel.version, maj::VERSION)).strong().color(GREEN));
+                if self.update_busy {
+                    ui.spinner();
+                    ui.label(RichText::new("Téléchargement…").color(MUTED));
+                } else if primary_button(ui, "Installer et redémarrer").clicked() {
+                    install = true;
+                }
+            });
+        });
+        ui.add_space(12.0);
+        if install {
+            self.update_busy = true;
+            let (token, tx) = (self.saved.github_token.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::UpdateStarted(maj::download_and_install(&rel, &token)));
+            });
+        }
+    }
+
     /// Remet la place comme avant le travail `k` du jeu actif (dans un thread).
     fn undo_work(&mut self, k: usize) {
         let i = self.saved.current;
@@ -956,7 +1058,7 @@ impl App {
         for path in dropped {
             self.add_reference(path);
         }
-        let (mut send, mut refresh, mut skeleton, mut build_all, mut undo) = (false, false, false, false, None);
+        let (mut send, mut refresh, mut skeleton, mut build_all, mut undo, mut fix_bug) = (false, false, false, false, None, false);
         let confirm_undo = &mut self.confirm_undo;
         let Some(p) = self.saved.projects.get_mut(self.saved.current) else { return };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -990,6 +1092,13 @@ impl App {
                         ui.label(RichText::new("Le chef travaille…").color(MUTED));
                     } else if primary_button(ui, "Envoyer").clicked() || enter {
                         send = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.bug_input).desired_width(ui.available_width() - 150.0).hint_text("Un bug ? Décris-le : le Testeur le reproduit dans Studio puis le corrige"));
+                    if !busy && secondary_button(ui, "Corriger ce bug").clicked() {
+                        fix_bug = true;
                     }
                 });
             });
@@ -1163,6 +1272,9 @@ impl App {
         });
         if send {
             self.send_chat();
+        }
+        if fix_bug {
+            self.fix_bug();
         }
         if refresh {
             self.refresh_tree();
@@ -1591,6 +1703,19 @@ impl App {
         let mut test = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.essai_card(ui);
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                ui.label(RichText::new(format!("Mises à jour (version {})", maj::VERSION)).strong());
+                ui.label(RichText::new("L'appli cherche la dernière version sur GitHub à chaque démarrage. Le dépôt est privé : colle un jeton GitHub qui peut lire le dépôt (permission Contents : lecture).").color(MUTED).small());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.saved.github_token).password(true).desired_width(360.0).hint_text("jeton GitHub"));
+                    if self.update_busy {
+                        ui.spinner();
+                    } else if secondary_button(ui, "Vérifier maintenant").clicked() {
+                        self.check_update();
+                    }
+                });
+            });
             ui.add_space(12.0);
             card(ui, |ui| {
                 egui::Grid::new("presets").num_columns(5).spacing([14.0, 10.0]).show(ui, |ui| {
@@ -2546,6 +2671,11 @@ impl eframe::App for App {
                 let bar = egui::Rect::from_min_size(egui::pos2(top.left() - 32.0, top.top()), egui::vec2(top.width() + 64.0, 3.0));
                 gradient_rect(ui.painter(), bar, VIOLET, BLUE);
                 ui.add_space(24.0);
+                if !self.stats_loaded && matches!(self.page, Page::Games | Page::Dashboard) {
+                    self.stats_loaded = true;
+                    self.refresh_all_stats();
+                }
+                self.update_banner(ui);
                 match self.page {
                     Page::Project => self.page_project(ui),
                     Page::Agents => self.page_agents(ui),
@@ -2566,6 +2696,10 @@ impl eframe::App for App {
                 }
             });
 
+        if self.quit {
+            self.save_if_changed();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // Sauvegarde ce qui a changé, au plus toutes les 2 s (pas à chaque image ni à chaque touche).
         if self.save_check.elapsed() >= std::time::Duration::from_secs(2) {
             self.save_check = std::time::Instant::now();

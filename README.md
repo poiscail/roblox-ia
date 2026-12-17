@@ -94,6 +94,16 @@ Page « Événements » : choisis Nouvel An, Saint-Valentin, Pâques, Été, Hal
 - **Sécurité et perf** (page) : `src/securite.rs` lit tous les scripts par MCP et cherche RemoteEvent non vérifiés, montants venant du client, leaderstats changés côté client, backdoors (`require(id)`, `loadstring`, `getfenv`), puis « Corriger avec l'IA » réécrit les scripts fautifs. `src/performance.rs` compte pièces, scripts, lumières, effets et mémoire, donne des conseils et « Alléger la map » (StreamingEnabled, petites ombres, RenderFidelity auto, décor ancré). Les deux copient la place avant : annulable dans Historique.
 - **Tableau de bord** (page) : tous les jeux, leur avancement, visites, joueurs, favoris, ce qui reste à faire et le dernier travail.
 
+## Lot 9 : vitesse, cache, parallèle, bugs, modèles, quêtes, mises à jour
+
+- **Démarrage plus rapide** : les stats des jeux ne sont demandées qu'à la première ouverture de « Mes jeux » ou du « Tableau de bord ».
+- **Cache des réponses IA** : même modèle et mêmes messages = même réponse, sans rappeler l'IA (300 réponses gardées tant que l'appli tourne). Une réponse qui donne un code fautif est oubliée.
+- **Agents en parallèle** : Terrain, Lumière et Son écrivent leur code en même temps que les autres ; l'envoi à Studio reste dans l'ordre (une sauvegarde par agent).
+- **Mode « corriger ce bug »** (page Projet) : tu décris le bug, le Testeur écrit un test qui le reproduit pendant une partie, le confie à l'agent fautif, puis relance le test (3 corrections au plus). « Annuler » sur son travail défait les corrections.
+- **Modèles de jeux** : Simulator, Horreur, Course et Combat en plus d'Obby et Tycoon.
+- **Agent Quêtes et succès** : badges (ID à remplir, 0 = ignoré), récompense quotidienne avec série de jours, missions (DataStore `Quetes_v1`, BindableEvent `Avancer`).
+- **Mises à jour auto** (`src/maj.rs`) : au démarrage, l'appli lit la dernière release GitHub ; si elle est plus récente, un bandeau propose « Installer et redémarrer » (télécharge `Brickmind-Setup.exe` et le lance). Dépôt privé : coller un jeton GitHub en lecture dans Réglages. La version vient du tag (`BRICKMIND_VERSION` dans le workflow).
+
 ## Installateur Windows
 
 Pour obtenir `Brickmind-Setup.exe`, pousse un tag `v*` (ex. `git tag v0.1.0 && git push origin v0.1.0`) ou lance le workflow « Installateur Windows » à la main dans l'onglet Actions : le .exe est dans les artefacts, et joint à la release GitHub pour un tag. En local : `cargo build --release`, puis ouvre `installer\brickmind.iss` dans [Inno Setup](https://jrsoftware.org/isinfo.php) et compile (sortie dans `dist\`). L'installateur met Brickmind dans le menu Démarrer et installe Rojo et ffmpeg par winget (cases cochées par défaut) ; sans winget, il donne les liens pour les installer à la main.

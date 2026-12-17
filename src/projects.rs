@@ -235,6 +235,9 @@ pub struct Saved {
     /// Clé API Open Cloud (permission universe.analytics:read).
     #[serde(default)]
     pub analytics_key: String,
+    /// Jeton GitHub (lecture du dépôt privé) pour les mises à jour de l'appli (maj.rs).
+    #[serde(default)]
+    pub github_token: String,
 }
 
 fn path() -> Option<std::path::PathBuf> {
