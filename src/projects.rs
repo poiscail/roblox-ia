@@ -64,6 +64,10 @@ pub struct Work {
     pub code: String,
     pub applied: bool,
     pub date: String,
+    /// Sauvegarde de la place prise juste avant ce travail (vide : pas annulable).
+    pub backup: String,
+    /// Défait par « Annuler » (ce travail ou un plus ancien).
+    pub undone: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
@@ -117,6 +121,13 @@ impl Project {
         self.work.push(w);
         let extra = self.work.len().saturating_sub(MAX_WORK);
         self.work.drain(..extra);
+    }
+
+    /// La place a été remise comme avant la sauvegarde `id` : ce travail et les suivants sont défaits.
+    pub fn mark_undone(&mut self, id: &str) {
+        for w in self.work.iter_mut().filter(|w| !w.backup.is_empty() && w.backup.as_str() >= id) {
+            w.undone = true;
+        }
     }
 
     pub fn add_decision(&mut self, text: &str) {
@@ -245,7 +256,7 @@ mod tests {
         p.add_decision("Thème : île tropicale");
         p.add_decision("Thème : île tropicale"); // pas de doublon
         p.add_decision("  ");
-        p.add_work(Work { agent: "Map".into(), task: "une île".into(), summary: "île créée".into(), code: "return 1".into(), applied: true, date: now() });
+        p.add_work(Work { agent: "Map".into(), task: "une île".into(), summary: "île créée".into(), code: "return 1".into(), applied: true, date: now(), ..Default::default() });
         p.add_chat("user", "", "Ajoute un chrono");
         p.add_chat("agent", "Scripts", "chrono ajouté");
         let s = Saved { projects: vec![p.clone()], ..Default::default() };
@@ -267,6 +278,17 @@ mod tests {
             p.add_chat("user", "", "x");
         }
         assert_eq!(p.chat.len(), MAX_CHAT);
+    }
+
+    #[test]
+    fn undo_marks_later_work() {
+        let mut p = Project::new("Obby");
+        for (agent, backup) in [("Map", "1000000000001"), ("UI", ""), ("Scripts", "1000000000003"), ("Map", "1000000000004")] {
+            p.add_work(Work { agent: agent.into(), backup: backup.into(), ..Default::default() });
+        }
+        p.mark_undone("1000000000003");
+        let undone: Vec<bool> = p.work.iter().map(|w| w.undone).collect();
+        assert_eq!(undone, [false, false, true, true]);
     }
 
     #[test]

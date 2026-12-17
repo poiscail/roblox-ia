@@ -32,6 +32,8 @@ Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l
 - **Description IA** : écrite par l'IA (français + anglais), modifiable, bouton Copier.
 - **Mes jeux** : l'appli note les stats publiques chaque jour ; courbe des visites par jour, alertes (visites en chute, favoris en baisse, plus personne en ligne, joueurs par jour en chute avec Analytics) et tableau pour comparer ses jeux.
 
+**Annuler un travail** : avant que chaque agent touche à la place, l'appli en range une copie dans `ServerStorage/RobloxIA_Sauvegardes` (les 5 dernières sont gardées et enregistrées avec la place ; les scripts n'y tournent pas). Dans « Travail des agents », le bouton **Annuler** remet la place comme juste avant ce travail : les travaux faits après sont défaits aussi. Sont copiés : Workspace (sauf caméra), terrain, Lighting (objets et réglages principaux), ReplicatedStorage, ServerScriptService, ServerStorage, StarterGui, StarterPack, SoundService et les scripts de StarterPlayer.
+
 ## Activer le serveur MCP de Studio (obligatoire)
 
 Dans Roblox Studio : ouvrir **Assistant**, cliquer sur **…** > **Manage MCP Servers**, activer **Enable Studio as MCP server**. L'appli lance alors le serveur via `%LOCALAPPDATA%\Roblox\mcp.bat` (fourni avec Studio).

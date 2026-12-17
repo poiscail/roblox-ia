@@ -502,6 +502,11 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
             works.push(work);
             continue;
         }
+        // Copie de la place avant d'y toucher, pour pouvoir annuler ce travail (page Projet).
+        match crate::sauvegarde::snapshot(mcp) {
+            Ok(id) => work.backup = id,
+            Err(e) => log(false, format!("{} : sauvegarde impossible ({e}), ce travail ne pourra pas être annulé", agent.name)),
+        }
         // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
         let system = system_prompt(agent, &request, &task);
         let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
