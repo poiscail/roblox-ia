@@ -148,6 +148,7 @@ struct App {
     rx: Receiver<Msg>,
     saved: Saved,
     last_saved: String,
+    save_check: std::time::Instant,
     // Agents
     request: String,
     agents_busy: bool,
@@ -244,6 +245,7 @@ impl App {
             rx,
             saved,
             last_saved,
+            save_check: std::time::Instant::now(),
             request: "Un obby sur une île tropicale avec 10 niveaux, un chrono et un classement des meilleurs temps.".into(),
             agents_busy: false,
             agent_state: Default::default(),
@@ -1511,6 +1513,12 @@ impl App {
             } else if self.saved.current >= self.saved.projects.len() {
                 self.saved.current = 0;
             }
+            // Idem pour le jeu que les agents construisent en ce moment.
+            if i < self.run_project {
+                self.run_project -= 1;
+            } else if i == self.run_project {
+                self.run_project = usize::MAX; // jeu effacé : ses étapes ne vont à aucun autre
+            }
             self.refresh_all_stats();
         }
     }
@@ -2373,7 +2381,7 @@ fn watch_studio(tx: Sender<Msg>) {
             }
             if let Some(m) = &conn {
                 let r = m.run_luau(mcp::PLACE_LUAU).and_then(|t| {
-                    let json = t.find('{').zip(t.rfind('}')).map(|(a, b)| &t[a..=b]).unwrap_or(&t);
+                    let json = ai::json_part(&t, '{', '}').unwrap_or(&t);
                     serde_json::from_str(json).map_err(|e| format!("réponse de Studio illisible : {e}"))
                 });
                 if r.is_err() {
@@ -2558,7 +2566,20 @@ impl eframe::App for App {
                 }
             });
 
-        // Sauvegarde dès qu'un projet ou un réglage change.
+        // Sauvegarde ce qui a changé, au plus toutes les 2 s (pas à chaque image ni à chaque touche).
+        if self.save_check.elapsed() >= std::time::Duration::from_secs(2) {
+            self.save_check = std::time::Instant::now();
+            self.save_if_changed();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_if_changed();
+    }
+}
+
+impl App {
+    fn save_if_changed(&mut self) {
         let json = self.saved.to_json();
         if json != self.last_saved {
             Saved::save_json(&json);

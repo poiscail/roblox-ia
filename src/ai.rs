@@ -531,11 +531,15 @@ fn looks_cut(code: &str) -> bool {
     !last.starts_with("return") || check_syntax(last).is_err()
 }
 
+/// Le JSON entouré de texte : du premier `open` au dernier `close`. None s'il manque (ou s'ils sont dans le désordre).
+pub fn json_part(text: &str, open: char, close: char) -> Option<&str> {
+    text.get(text.find(open)?..=text.rfind(close)?)
+}
+
 /// Lit le JSON du chef : une tâche (éventuellement vide) par agent, dans l'ordre de AGENTS.
 pub fn parse_plan(text: &str) -> Result<Vec<String>, String> {
-    let (a, b) = (text.find('{'), text.rfind('}'));
-    let (Some(a), Some(b)) = (a, b) else { return Err("le chef n'a pas renvoyé de JSON".into()) };
-    let v: Value = serde_json::from_str(&text[a..=b]).map_err(|e| format!("JSON du chef illisible : {e}"))?;
+    let json = json_part(text, '{', '}').ok_or("le chef n'a pas renvoyé de JSON")?;
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("JSON du chef illisible : {e}"))?;
     Ok(AGENTS.iter().map(|ag| v[ag.key].as_str().unwrap_or("").trim().to_string()).collect())
 }
 
@@ -665,12 +669,11 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
         works.push(work);
     }
     // L'agent Testeur joue au jeu et renvoie les bugs aux agents (serveur MCP officiel seulement).
-    if mcp.can_playtest() {
-        if works.iter().any(|w| w.applied) {
+    if mcp.can_playtest()
+        && works.iter().any(|w| w.applied) {
             let test = crate::testeur::run(&cfg, &request, &mut works, mcp, &tx);
             works.push(test);
         }
-    }
     log(true, "Agents : travail terminé".into());
     let _ = tx.send(Msg::PipelineEnd);
     works
@@ -768,6 +771,15 @@ return table.concat(lines, "\n")"#;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_part_never_panics() {
+        assert_eq!(json_part("ok {\"a\": 1} fin", '{', '}'), Some("{\"a\": 1}"));
+        assert_eq!(json_part("} puis {", '{', '}'), None);
+        assert_eq!(json_part("", '[', ']'), None);
+        assert_eq!(json_part("é [1] è", '[', ']'), Some("[1]"));
+        assert!(parse_plan("} rien {").is_err());
+    }
 
     #[test]
     fn code_is_extracted() {
