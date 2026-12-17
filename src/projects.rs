@@ -46,6 +46,8 @@ pub struct Project {
     pub balance: Vec<String>,
     /// Dernières tâches tirées des retours des joueurs (retours.rs).
     pub retours: Vec<String>,
+    /// Game Passes et Developer Products proposés par l'agent Monétisation.
+    pub offers: Vec<crate::monetisation::Offer>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]

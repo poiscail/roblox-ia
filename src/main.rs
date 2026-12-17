@@ -7,6 +7,7 @@ mod docs;
 mod gameplan;
 mod evenements;
 mod equilibrage;
+mod monetisation;
 mod mcp;
 mod modeles3d;
 mod projects;
@@ -91,6 +92,10 @@ pub enum Msg {
     Balance(usize, String, Result<Vec<String>, String>),
     /// (position du projet, son nom, tâches tirées des retours des joueurs).
     Retours(usize, String, Result<Vec<String>, String>),
+    /// (position du projet, son nom, offres proposées par l'agent Monétisation).
+    Offers(usize, String, Result<Vec<monetisation::Offer>, String>),
+    /// (position du projet, son nom, position de l'offre, ID créé sur Roblox).
+    OfferCreated(usize, String, usize, Result<u64, String>),
     /// (position du projet, son nom, ID de la sauvegarde remise, résultat).
     Restored(usize, String, String, Result<String, String>),
     /// Morceau gardé (ou erreur) / résultat d'une insertion depuis la bibliothèque.
@@ -181,6 +186,7 @@ struct App {
     refs_busy: usize,
     balance_busy: bool,
     retours_busy: bool,
+    offers_busy: bool,
     // Bibliothèque
     piece_name: String,
     library_filter: String,
@@ -247,6 +253,7 @@ impl App {
             refs_busy: 0,
             balance_busy: false,
             retours_busy: false,
+            offers_busy: false,
             piece_name: String::new(),
             library_filter: String::new(),
             library_busy: false,
@@ -318,6 +325,26 @@ impl App {
                     Err(e) => self.log.push((false, format!("Agent Retours des joueurs : {e}"))),
                 }
             }
+            Msg::Offers(i, name, r) => {
+                self.offers_busy = false;
+                match r {
+                    Ok(list) => {
+                        if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                            p.offers = list;
+                        }
+                    }
+                    Err(e) => self.log.push((false, format!("Agent Monétisation : {e}"))),
+                }
+            }
+            Msg::OfferCreated(i, name, k, r) => match r {
+                Ok(id) => {
+                    if let Some(o) = self.saved.projects.get_mut(i).filter(|p| p.name == name).and_then(|p| p.offers.get_mut(k)) {
+                        o.id = Some(id);
+                        self.log.push((true, format!("{} « {} » créé sur Roblox (ID {id}).", o.kind(), o.name)));
+                    }
+                }
+                Err(e) => self.log.push((false, format!("Agent Monétisation : {e}"))),
+            },
             Msg::Stats(i, id, r) => {
                 if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.roblox_id.trim() == id) {
                     if let Ok(s) = &r {
@@ -1225,6 +1252,10 @@ impl App {
         let mut balance = None;
         let mut give = None;
         let balance_busy = self.balance_busy;
+        let mut offers = None;
+        let mut create = None;
+        let mut wire = None;
+        let offers_busy = self.offers_busy;
         let has_key = !self.saved.analytics_key.trim().is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             publier::compare_view(ui, &self.saved.projects);
@@ -1316,6 +1347,42 @@ impl App {
                                     ui.label(RichText::new(t).small());
                                 });
                             }
+                            ui.horizontal(|ui| {
+                                if offers_busy {
+                                    ui.spinner();
+                                    ui.label(RichText::new("L'agent Monétisation prépare les offres…").color(MUTED).small());
+                                } else if ui.small_button("💰 Monétisation").on_hover_text("L'IA propose des Game Passes et des Developer Products, avec des prix tirés de ces stats.").clicked() {
+                                    offers = Some(i);
+                                }
+                            });
+                            for (k, o) in p.offers.iter_mut().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(o.kind()).color(VIOLET).small());
+                                    match o.id {
+                                        Some(id) => {
+                                            ui.label(RichText::new(format!("{} · {} R$ · ID {id}", o.name, o.price)).small());
+                                        }
+                                        None => {
+                                            ui.add(egui::TextEdit::singleline(&mut o.name).desired_width(160.0));
+                                            ui.add(egui::DragValue::new(&mut o.price).range(1..=1_000_000).suffix(" R$"));
+                                            if has_key && ui.small_button("Créer sur Roblox").clicked() {
+                                                create = Some((i, s.universe_id, k, o.clone()));
+                                            }
+                                        }
+                                    }
+                                    ui.label(RichText::new(&o.description).color(MUTED).small());
+                                });
+                            }
+                            if !p.offers.is_empty() {
+                                ui.horizontal(|ui| {
+                                    if !has_key {
+                                        ui.label(RichText::new("Pour créer les offres sur Roblox : clé avec game-pass:write et developer-product:write dans Réglages.").color(MUTED).small());
+                                    }
+                                    if p.offers.iter().any(|o| o.id.is_some()) && ui.small_button("Brancher dans le jeu").on_hover_text("L'agent Économie ajoute les boutons d'achat et leurs effets.").clicked() {
+                                        wire = Some((i, monetisation::wiring(&p.offers)));
+                                    }
+                                });
+                            }
                         }
                     }
                     ui.add(egui::TextEdit::singleline(&mut p.notes).desired_width(f32::INFINITY).hint_text("Notes : prochaine chose à faire…"));
@@ -1331,6 +1398,20 @@ impl App {
         }
         if let Some(i) = retours {
             self.ask_retours(i, None);
+        }
+        if let Some(i) = offers {
+            self.ask_offers(i);
+        }
+        if let Some((i, universe, k, o)) = create {
+            let (key, name, tx) = (self.saved.analytics_key.clone(), self.saved.projects[i].name.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::OfferCreated(i, name, k, monetisation::create(&key, universe, &o)));
+            });
+        }
+        if let Some((i, w)) = wire {
+            self.saved.current = i;
+            self.request = w;
+            self.page = Page::Agents;
         }
         if let Some((i, b)) = give {
             self.saved.current = i;
@@ -1386,6 +1467,22 @@ impl App {
         self.retours_busy = true;
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Retours(i, name, retours::analyse(&cfg, &context, stats.as_ref(), csv.as_deref())));
+        });
+    }
+
+    /// Agent Monétisation : mêmes chiffres que l'Équilibrage, réponse dans Msg::Offers.
+    fn ask_offers(&mut self, i: usize) {
+        let Some(p) = self.saved.projects.get(i) else { return };
+        let Some(Ok(stats)) = &p.stats else { return };
+        let analytics = match &p.analytics {
+            Some(Ok(series)) => Some(series.clone()),
+            _ => None,
+        };
+        let facts = equilibrage::facts(stats, analytics.as_deref());
+        let (cfg, context, name, tx) = (self.saved.ai.clone(), p.context(), p.name.clone(), self.tx.clone());
+        self.offers_busy = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Offers(i, name, monetisation::propose(&cfg, &context, &facts)));
         });
     }
 
@@ -1485,6 +1582,7 @@ impl App {
                 ui.label(RichText::new("1. Ouvre la page des clés API Roblox (lien ci-dessous) et crée une clé.").color(MUTED).small());
                 ui.label(RichText::new("2. Dans « Access Permissions », ajoute « universe-analytics », choisis ton jeu et coche universe.analytics:read.").color(MUTED).small());
                 ui.label(RichText::new("3. Colle la clé ici, puis « Stats avancées » dans Mes jeux.").color(MUTED).small());
+                ui.label(RichText::new("Pour que l'agent Monétisation crée les offres : coche aussi game-pass:write et developer-product:write sur ton jeu.").color(MUTED).small());
                 ui.hyperlink_to("Créer une clé API Roblox", "https://create.roblox.com/dashboard/credentials");
                 ui.add(egui::TextEdit::singleline(&mut self.saved.analytics_key).password(true).desired_width(420.0).hint_text("clé API Open Cloud"));
             });
