@@ -1,4 +1,5 @@
-//! Agents IA : un chef découpe la demande, puis un agent par domaine (map, interface, scripts)
+//! Agents IA : un chef découpe la demande, puis un agent par domaine (assets, map, données, économie,
+//! scripts, interface, son)
 //! écrit du Luau qui part directement dans Studio. En cas d'erreur, l'agent corrige une fois.
 //!
 //! Toute IA au format OpenAI (`/chat/completions`) marche : Pollinations (gratuit sans clé),
@@ -92,6 +93,8 @@ pub const PRESETS: [Preset; 6] = [
 pub struct Agent {
     pub name: &'static str,
     pub key: &'static str,
+    /// Son rôle en quelques mots (carte de l'agent et liste donnée au chef).
+    pub role: &'static str,
     /// Étape du projet cochée quand l'agent réussit (voir projects::STEPS).
     pub step: usize,
     /// Classes Roblox dont on lui donne la doc.
@@ -99,10 +102,22 @@ pub struct Agent {
     prompt: &'static str,
 }
 
-pub const AGENTS: [Agent; 3] = [
+/// Dans l'ordre de passage : chacun voit ce que les précédents ont créé (noms, RemoteEvent, leaderstats).
+/// Règles des nouveaux agents (Données, Économie) reprises d'agency-agents (MIT, msitarzewski/agency-agents).
+pub const AGENTS: [Agent; 7] = [
+    Agent {
+        name: "Assets",
+        key: "assets",
+        role: "Modèles tout faits du Creator Store (arbres, maisons…)",
+        step: 0,
+        classes: &[],
+        // Pas de Luau : cet agent cherche et insère des modèles tout faits (voir insert_store_models).
+        prompt: "",
+    },
     Agent {
         name: "Map",
         key: "map",
+        role: "Décor et terrain",
         step: 0,
         classes: &["Part", "Model", "Folder", "SpawnLocation", "Lighting", "Terrain"],
         prompt: "Tu es l'agent MAP. Tu construis le décor et le terrain : sol, bâtiments, obstacles, \
@@ -111,24 +126,73 @@ pub const AGENTS: [Agent; 3] = [
                  Pièces ancrées (Anchored = true), couleurs et matériaux soignés.",
     },
     Agent {
+        name: "Données",
+        key: "donnees",
+        role: "Sauvegarde et leaderstats",
+        step: 2,
+        classes: &["DataStoreService", "GlobalDataStore", "Players", "Folder", "IntValue", "Script"],
+        prompt: "Tu es l'agent DONNÉES. Tu crées un Script « Donnees_IA » dans ServerScriptService (remplace-le s'il existe) \
+                 qui sauvegarde la progression des joueurs. À l'arrivée d'un joueur : un Folder « leaderstats » avec \
+                 les IntValue demandées (ex. Pièces, Niveau), chargées depuis le DataStore « DonneesJoueurs_v1 » \
+                 avec la clé « Joueur_ » .. UserId. Règles : chaque appel DataStore dans pcall avec 3 essais \
+                 et une attente croissante ; UpdateAsync plutôt que SetAsync ; sauvegarde à PlayerRemoving, \
+                 toutes les 60 s et dans game:BindToClose ; valeurs par défaut si rien n'est trouvé ; \
+                 aucune donnée venant du client. Les autres scripts lisent et changent seulement les leaderstats.",
+    },
+    Agent {
+        name: "Économie",
+        key: "economie",
+        role: "Monnaie, boutique, game pass",
+        step: 2,
+        classes: &["MarketplaceService", "RemoteEvent", "ReplicatedStorage", "Players", "Script"],
+        prompt: "Tu es l'agent ÉCONOMIE. Tu crées un Script « Economie_IA » dans ServerScriptService et un Folder \
+                 « Economie_IA » dans ReplicatedStorage avec un RemoteEvent « Acheter » (remplace-les s'ils existent). \
+                 La monnaie est une valeur des leaderstats (crée-la si l'agent Données ne l'a pas fait). \
+                 Règles : prix, gains et achats calculés UNIQUEMENT côté serveur, jamais de montant venant du client ; \
+                 vérifie le solde avant de retirer ; une table PRIX en haut du script. \
+                 Robux : constantes GAME_PASS_ID et PRODUIT_ID en haut, à 0 par défaut (le créateur les remplira) et ignorées \
+                 si 0 ; game pass vérifié avec pcall(MarketplaceService.UserOwnsGamePassAsync, …) ; \
+                 produits via MarketplaceService.ProcessReceipt qui renvoie PurchaseGranted seulement une fois l'objet donné.",
+    },
+    Agent {
+        name: "Scripts",
+        key: "scripts",
+        role: "Logique du jeu",
+        step: 2,
+        classes: &["Script", "LocalScript", "RemoteEvent", "Players", "ReplicatedStorage", "ServerScriptService", "BasePart"],
+        prompt: "Tu es l'agent SCRIPTS. Tu écris la logique du jeu : Script dans ServerScriptService, \
+                 LocalScript dans StarterPlayer.StarterPlayerScripts, RemoteEvent dans ReplicatedStorage. \
+                 Si les agents Données ou Économie sont passés, réutilise leurs leaderstats et RemoteEvent sans les recréer. \
+                 Crée chaque script avec Instance.new puis remplis sa propriété Source \
+                 avec le code Luau du jeu. Nomme-les avec le suffixe « _IA » et remplace ceux qui existent déjà.",
+    },
+    Agent {
         name: "Interface",
         key: "ui",
+        role: "Interface joueur",
         step: 1,
         classes: &["ScreenGui", "Frame", "TextLabel", "TextButton", "UICorner", "UIStroke", "LocalScript"],
         prompt: "Tu es l'agent INTERFACE. Tu crées l'interface joueur : un ScreenGui « UI_IA » dans StarterGui \
                  (remplace-le s'il existe) avec Frame, TextLabel, TextButton, UICorner, UIStroke… \
                  Interface moderne, lisible sur PC et mobile (Scale plutôt qu'Offset). \
-                 La logique côté client va dans un LocalScript dans ce ScreenGui (remplis sa propriété Source).",
+                 La logique côté client va dans un LocalScript dans ce ScreenGui (remplis sa propriété Source). \
+                 Une boutique envoie seulement l'objet voulu au RemoteEvent de l'agent Économie, jamais un prix.",
     },
     Agent {
-        name: "Scripts",
-        key: "scripts",
-        step: 2,
-        classes: &["Script", "LocalScript", "RemoteEvent", "Players", "ReplicatedStorage", "ServerScriptService", "BasePart"],
-        prompt: "Tu es l'agent SCRIPTS. Tu écris la logique du jeu : Script dans ServerScriptService, \
-                 LocalScript dans StarterPlayer.StarterPlayerScripts, RemoteEvent dans ReplicatedStorage, \
-                 leaderstats si utile. Crée chaque script avec Instance.new puis remplis sa propriété Source \
-                 avec le code Luau du jeu. Nomme-les avec le suffixe « _IA » et remplace ceux qui existent déjà.",
+        name: "Son",
+        key: "son",
+        role: "Musique, bruitages, ambiance",
+        step: 0,
+        classes: &["Sound", "SoundService", "SoundGroup", "AssetService"],
+        prompt: "Tu es l'agent SON. Tu ajoutes musique, bruitages et ambiance. Trouve les sons dans le Creator Store \
+                 depuis ton code avec AssetService:SearchAudio : \
+                 local p = Instance.new(\"AudioSearchParams\") ; p.SearchKeyword = \"rain\" ; \
+                 p.AudioSubType = Enum.AudioSubType.SoundEffect (ou Music) ; \
+                 local ok, pages = pcall(function() return game:GetService(\"AssetService\"):SearchAudio(p) end) ; \
+                 si ok, pages:GetCurrentPage()[1].Id est l'id du premier son (mots-clés en anglais, vérifie que la liste n'est pas vide). \
+                 SoundId = \"rbxassetid://\" .. id. Musique de fond : Sound dans SoundService, Looped, Volume 0.3 au plus, \
+                 jouée par un LocalScript. Bruitages : Sound dans la Part ou l'objet concerné. \
+                 Range les sons globaux dans un Folder « Sons_IA » dans SoundService (remplace-le s'il existe).",
     },
 ];
 
@@ -154,10 +218,17 @@ pub fn system_prompt(agent: &Agent, request: &str, task: &str) -> String {
     }
 }
 
-const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande en trois tâches précises, \
-    une par agent : map (décor, terrain), ui (interface joueur), scripts (logique du jeu). \
-    Réponds UNIQUEMENT en JSON : {\"map\": \"...\", \"ui\": \"...\", \"scripts\": \"...\"}. \
+const CHEF: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox. Découpe la demande en tâches précises, \
+    une par agent : {agents}. Laisse vide un agent inutile pour cette demande. \
+    Réponds UNIQUEMENT en JSON : {{json}}. \
     Mets une chaîne vide pour un agent qui n'a rien à faire.";
+
+/// Remplit {agents} (clé et rôle de chaque agent) et {json} (une clé vide par agent) dans un prompt du chef.
+fn chef_prompt(p: &str) -> String {
+    let agents = AGENTS.iter().map(|a| format!("{} ({})", a.key, a.role.to_lowercase())).collect::<Vec<_>>().join(", ");
+    let json = AGENTS.iter().map(|a| format!("\"{}\": \"\"", a.key)).collect::<Vec<_>>().join(", ");
+    p.replace("{agents}", &agents).replace("{json}", &json)
+}
 
 /// Un appel à l'IA : renvoie le texte de la réponse.
 /// Les offres gratuites limitent le rythme (Pollinations : 1 réponse / 45 s) : on attend et on réessaie.
@@ -279,13 +350,13 @@ const PICKER: &str = "Tu choisis des objets tout faits dans le Creator Store de 
     (arbres, rochers, maisons, véhicules…). Réponds UNIQUEMENT avec une liste JSON de 0 à 4 mots-clés de recherche \
     en anglais, par exemple [\"palm tree\", \"rock\"]. Liste vide [] si la tâche n'en a pas besoin.";
 
-/// Agent Map : l'IA choisit des mots-clés, on cherche dans le Creator Store (même recherche que
+/// Agent Assets : l'IA choisit des mots-clés, on cherche dans le Creator Store (même recherche que
 /// la page Catalogue) et on insère le premier modèle gratuit sans script. Renvoie la note pour l'agent.
 fn insert_store_models(cfg: &AiConfig, task: &str, mcp: &Mcp, tx: &Sender<Msg>) -> String {
     let answer = match chat(cfg, &[msg("system", PICKER), msg("user", task)]) {
         Ok(a) => a,
         Err(e) => {
-            let _ = tx.send(Msg::Log(false, format!("Map : choix des modèles impossible : {e}")));
+            let _ = tx.send(Msg::Log(false, format!("Assets : choix des modèles impossible : {e}")));
             return String::new();
         }
     };
@@ -297,17 +368,17 @@ fn insert_store_models(cfg: &AiConfig, task: &str, mcp: &Mcp, tx: &Sender<Msg>) 
     for kw in keywords.iter().take(4) {
         // Sans script : un modèle inconnu avec des scripts pourrait contenir n'importe quoi.
         let Some(asset) = crate::roblox::search(kw, 10).ok().and_then(|l| l.into_iter().find(|a| a.free && !a.has_scripts)) else {
-            let _ = tx.send(Msg::Log(false, format!("Map : aucun modèle gratuit et sans script pour « {kw} »")));
+            let _ = tx.send(Msg::Log(false, format!("Assets : aucun modèle gratuit et sans script pour « {kw} »")));
             continue;
         };
         let result = mcp.insert_asset(asset.id);
         match result {
             Ok(out) => {
-                let _ = tx.send(Msg::Log(true, format!("Map : modèle « {} » ({}) inséré depuis le Creator Store", asset.name, asset.id)));
+                let _ = tx.send(Msg::Log(true, format!("Assets : modèle « {} » ({}) inséré depuis le Creator Store", asset.name, asset.id)));
                 inserted.push(format!("« {} » (id {}, recherche « {kw} ») : {out}", asset.name, asset.id));
             }
             Err(e) => {
-                let _ = tx.send(Msg::Log(false, format!("Map : insertion de « {} » impossible : {e}", asset.name)));
+                let _ = tx.send(Msg::Log(false, format!("Assets : insertion de « {} » impossible : {e}", asset.name)));
             }
         }
     }
@@ -315,8 +386,8 @@ fn insert_store_models(cfg: &AiConfig, task: &str, mcp: &Mcp, tx: &Sender<Msg>) 
         return String::new();
     }
     format!(
-        "\nModèles du Creator Store déjà insérés dans Workspace (devant la caméra) : {}. \
-         Retrouve-les dans Workspace par leur nom, range-les dans Map_IA et place-les avec PivotTo ; clone-les si tu en veux plusieurs.",
+        "modèles du Creator Store insérés dans Workspace (devant la caméra) : {}. \
+         Agent Map : retrouve-les dans Workspace par leur nom, range-les dans Map_IA et place-les avec PivotTo ; clone-les si tu en veux plusieurs.",
         inserted.join(" ; ")
     )
 }
@@ -378,7 +449,7 @@ pub fn run_pipeline(cfg: AiConfig, request: String, mcp: &Mcp, tx: Sender<Msg>) 
 pub fn make_plan(cfg: &AiConfig, request: &str, tx: &Sender<Msg>) -> Option<Vec<String>> {
     // Agent 0 = chef, puis 1.. = AGENTS.
     let _ = tx.send(Msg::Agent(0, "Découpe la demande…".into()));
-    match chat(cfg, &[msg("system", CHEF), msg("user", request)]).and_then(|t| parse_plan(&t)) {
+    match chat(cfg, &[msg("system", &chef_prompt(CHEF)), msg("user", request)]).and_then(|t| parse_plan(&t)) {
         Ok(t) => {
             let _ = tx.send(Msg::Agent(0, "Plan prêt".into()));
             let _ = tx.send(Msg::Log(true, "Chef : plan prêt".into()));
@@ -414,13 +485,26 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
         }
         let mut work = Work { agent: agent.name.into(), task: task.clone(), ..Default::default() };
         log(true, format!("{} : {task}", agent.name));
+        // Agent Assets : pas de code, il insère des modèles tout faits que les suivants (Map) rangent.
+        if agent.key == "assets" {
+            state(slot, "Cherche des modèles…");
+            let note = insert_store_models(&cfg, &task, mcp, &tx);
+            work.applied = !note.is_empty();
+            work.summary = if note.is_empty() { "aucun modèle inséré".into() } else { note.clone() };
+            if note.is_empty() {
+                state(slot, "Rien trouvé");
+            } else {
+                state(slot, "Terminé");
+                done.push(format!("Assets : {note}"));
+                let _ = tx.send(Msg::StepDone(agent.step));
+            }
+            work.date = crate::projects::now();
+            works.push(work);
+            continue;
+        }
         // Extraits de la doc officielle Roblox utiles à cette tâche, pour qu'il invente moins.
         let system = system_prompt(agent, &request, &task);
-        let mut before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
-        if agent.key == "map" {
-            state(slot, "Choisit des modèles…");
-            before += &insert_store_models(&cfg, &task, mcp, &tx);
-        }
+        let before = if done.is_empty() { String::new() } else { format!("\nDéjà créé par les autres agents : {}", done.join(" ; ")) };
         let mut messages = vec![msg("system", &system), msg("user", &format!("Jeu demandé : {request}\nTa tâche : {task}{before}"))];
 
         for attempt in 1..=MAX_TRIES {
@@ -488,10 +572,10 @@ pub fn build(cfg: AiConfig, request: String, tasks: Vec<String>, mcp: &Mcp, tx: 
 const CHEF_CHAT: &str = "Tu es le CHEF DE PROJET d'un jeu Roblox et tu discutes avec son créateur. \
     Tu connais le plan du jeu, les décisions prises, l'arbre de la place ouverte dans Studio et la conversation récente. \
     À chaque message, soit tu réponds toi-même (question, conseil, rien à construire), soit tu confies des tâches \
-    précises aux agents : map (décor, terrain), ui (interface joueur), scripts (logique du jeu), \
+    précises aux agents : {agents}, \
     modele3d (un objet 3D sur mesure à modéliser, rarement). Tiens compte de ce qui existe déjà dans la place. \
     Si le créateur fixe un choix important à retenir pour la suite, résume-le dans decision (une phrase), sinon chaîne vide. \
-    Réponds UNIQUEMENT en JSON : {\"reponse\": \"ta réponse au créateur\", \"map\": \"\", \"ui\": \"\", \"scripts\": \"\", \"modele3d\": \"\", \"decision\": \"\"}.";
+    Réponds UNIQUEMENT en JSON : {\"reponse\": \"ta réponse au créateur\", {json}, \"modele3d\": \"\", \"decision\": \"\"}.";
 
 /// Ce que le chef décide pour un message du chat.
 #[derive(Debug, PartialEq, Default)]
@@ -525,7 +609,7 @@ pub struct Turn {
 /// `mcp` : None si Studio n'est pas joignable (le chef répond, rien n'est construit).
 pub fn chat_turn(cfg: AiConfig, context: String, message: String, mcp: Option<&Mcp>, tx: Sender<Msg>) -> Turn {
     let _ = tx.send(Msg::Agent(0, "Réfléchit…".into()));
-    let chef = match chat(&cfg, &[msg("system", CHEF_CHAT), msg("user", &format!("{context}\nNouveau message du créateur : {message}"))]) {
+    let chef = match chat(&cfg, &[msg("system", &chef_prompt(CHEF_CHAT)), msg("user", &format!("{context}\nNouveau message du créateur : {message}"))]) {
         Ok(t) => parse_chef(&t),
         Err(e) => {
             let _ = tx.send(Msg::Agent(0, "Échec".into()));
@@ -631,15 +715,25 @@ mod tests {
     #[test]
     fn plan_is_parsed() {
         let p = parse_plan("Voici : {\"map\": \"une île\", \"ui\": \"\", \"scripts\": \"des pièces\"} ok").unwrap();
-        assert_eq!(p, vec!["une île", "", "des pièces"]);
+        assert_eq!(p, vec!["", "une île", "", "", "des pièces", "", ""]);
         assert!(parse_plan("pas de json").is_err());
+    }
+
+    #[test]
+    fn chef_knows_every_agent() {
+        for p in [chef_prompt(CHEF), chef_prompt(CHEF_CHAT)] {
+            assert!(!p.contains("{agents}") && !p.contains("{json}"), "{p}");
+            for a in &AGENTS {
+                assert!(p.contains(&format!("\"{}\": \"\"", a.key)), "{} absent : {p}", a.key);
+            }
+        }
     }
 
     #[test]
     fn chef_reply_is_parsed() {
         let r = parse_chef("ok {\"reponse\": \"Je m'en occupe\", \"map\": \"\", \"ui\": \"un chrono\", \"scripts\": \" \", \"decision\": \"Chrono en haut\"}");
         assert_eq!(r.reply, "Je m'en occupe");
-        assert_eq!(r.tasks, vec!["", "un chrono", ""]);
+        assert_eq!(r.tasks, vec!["", "", "", "", "", "un chrono", ""]);
         assert_eq!((r.model3d.as_str(), r.decision.as_str()), ("", "Chrono en haut"));
         // Réponse sans JSON : le chef parle simplement.
         let r = parse_chef("Bonne idée, garde 10 niveaux.");
@@ -749,7 +843,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_chef() {
-        let t = chat(&AiConfig::default(), &[msg("system", CHEF), msg("user", "Un obby simple avec 3 niveaux")]).unwrap();
+        let t = chat(&AiConfig::default(), &[msg("system", &chef_prompt(CHEF)), msg("user", "Un obby simple avec 3 niveaux")]).unwrap();
         let plan = parse_plan(&t).unwrap();
         assert!(plan.iter().any(|t| !t.is_empty()), "{t}");
     }

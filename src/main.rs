@@ -117,8 +117,8 @@ struct App {
     // Agents
     request: String,
     agents_busy: bool,
-    agent_state: [String; 4],
-    agent_code: [String; 4],
+    agent_state: [String; ai::AGENTS.len() + 1],
+    agent_code: [String; ai::AGENTS.len() + 1],
     /// Montrer le plan du chef avant de construire.
     plan_first: bool,
     /// Projet visé par la construction en cours (fixé au lancement).
@@ -614,35 +614,42 @@ impl App {
             None => {}
         }
 
-        let names = ["Chef de projet", ai::AGENTS[0].name, ai::AGENTS[1].name, ai::AGENTS[2].name];
-        let roles = ["Découpe la demande", "Décor et terrain", "Interface joueur", "Logique du jeu"];
-        ui.columns(4, |cols| {
-            for (i, ui) in cols.iter_mut().enumerate() {
-                let state = &self.agent_state[i];
-                let color = match state.as_str() {
-                    "" | "Rien à faire" => MUTED,
-                    "Terminé" | "Plan prêt" => GREEN,
-                    "Échec" | "Studio absent" => RED,
-                    _ => YELLOW,
-                };
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        theme::dot(ui, color);
-                        ui.label(RichText::new(names[i]).strong());
-                    });
-                    ui.label(RichText::new(roles[i]).color(MUTED).small());
-                    ui.label(if state.is_empty() { "En attente" } else { state });
-                    if !self.agent_code[i].is_empty() {
-                        egui::CollapsingHeader::new("Voir le code").id_salt(("code", i)).show(ui, |ui| {
-                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                                ui.label(RichText::new(&self.agent_code[i]).monospace().small());
-                            });
-                        });
+        // Chef puis un agent par carte, 4 cartes par ligne.
+        let names: Vec<&str> = std::iter::once("Chef de projet").chain(ai::AGENTS.iter().map(|a| a.name)).collect();
+        let roles: Vec<&str> = std::iter::once("Découpe la demande").chain(ai::AGENTS.iter().map(|a| a.role)).collect();
+        for row in 0..names.len().div_ceil(4) {
+            ui.columns(4, |cols| {
+                for (c, ui) in cols.iter_mut().enumerate() {
+                    let i = row * 4 + c;
+                    if i >= names.len() {
+                        break;
                     }
-                });
-            }
-        });
-        ui.add_space(8.0);
+                    let state = &self.agent_state[i];
+                    let color = match state.as_str() {
+                        "" | "Rien à faire" | "Rien trouvé" => MUTED,
+                        "Terminé" | "Plan prêt" => GREEN,
+                        "Échec" | "Studio absent" => RED,
+                        _ => YELLOW,
+                    };
+                    card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::dot(ui, color);
+                            ui.label(RichText::new(names[i]).strong());
+                        });
+                        ui.label(RichText::new(roles[i]).color(MUTED).small());
+                        ui.label(if state.is_empty() { "En attente" } else { state });
+                        if !self.agent_code[i].is_empty() {
+                            egui::CollapsingHeader::new("Voir le code").id_salt(("code", i)).show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                    ui.label(RichText::new(&self.agent_code[i]).monospace().small());
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+            ui.add_space(8.0);
+        }
         ui.label(RichText::new("Si Studio renvoie une erreur, l'agent corrige son code. Puis le Testeur joue au jeu et renvoie les bugs aux agents (3 corrections au plus). Tout s'annule avec Ctrl+Z dans Studio.").color(MUTED).small());
     }
 
