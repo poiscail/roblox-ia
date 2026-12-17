@@ -12,6 +12,7 @@ mod modeles3d;
 mod projects;
 mod publier;
 mod references;
+mod retours;
 mod quota;
 mod roblox;
 mod testeur;
@@ -87,6 +88,8 @@ pub enum Msg {
     Event(usize, String, projects::Work),
     /// (position du projet, son nom, réglages proposés par l'agent Équilibrage).
     Balance(usize, String, Result<Vec<String>, String>),
+    /// (position du projet, son nom, tâches tirées des retours des joueurs).
+    Retours(usize, String, Result<Vec<String>, String>),
     /// (position du projet, son nom, ID de la sauvegarde remise, résultat).
     Restored(usize, String, String, Result<String, String>),
     /// Morceau gardé (ou erreur) / résultat d'une insertion depuis la bibliothèque.
@@ -176,6 +179,7 @@ struct App {
     /// Images de référence en cours d'analyse.
     refs_busy: usize,
     balance_busy: bool,
+    retours_busy: bool,
     // Bibliothèque
     piece_name: String,
     library_filter: String,
@@ -241,6 +245,7 @@ impl App {
             translate_busy: false,
             refs_busy: 0,
             balance_busy: false,
+            retours_busy: false,
             piece_name: String::new(),
             library_filter: String::new(),
             library_busy: false,
@@ -299,6 +304,17 @@ impl App {
                         }
                     }
                     Err(e) => self.log.push((false, format!("Agent Équilibrage : {e}"))),
+                }
+            }
+            Msg::Retours(i, name, r) => {
+                self.retours_busy = false;
+                match r {
+                    Ok(list) => {
+                        if let Some(p) = self.saved.projects.get_mut(i).filter(|p| p.name == name) {
+                            p.retours = list;
+                        }
+                    }
+                    Err(e) => self.log.push((false, format!("Agent Retours des joueurs : {e}"))),
                 }
             }
             Msg::Stats(i, id, r) => {
@@ -1189,10 +1205,21 @@ impl App {
                 .color(BLUE),
             );
         }
+        ui.label(
+            RichText::new("Retours des joueurs : glisse ici l'export CSV (Creator Dashboard > Retours > Exporter), il est lu pour le projet actuel.")
+                .color(MUTED)
+                .small(),
+        );
+        let dropped: Option<std::path::PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"))));
+        if let Some(path) = dropped {
+            self.ask_retours(self.saved.current, Some(path));
+        }
         ui.add_space(8.0);
 
         let mut delete = None;
         let mut refresh = None;
+        let mut retours = None;
+        let retours_busy = self.retours_busy;
         let mut deep = None;
         let mut balance = None;
         let mut give = None;
@@ -1262,6 +1289,12 @@ impl App {
                                 } else if ui.small_button("⚖ Conseils d'équilibrage").on_hover_text("L'IA lit ces stats et propose des réglages : difficulté, prix, récompenses.").clicked() {
                                     balance = Some(i);
                                 }
+                                if retours_busy {
+                                    ui.spinner();
+                                    ui.label(RichText::new("L'agent Retours lit les avis et les badges…").color(MUTED).small());
+                                } else if ui.small_button("💬 Retours des joueurs").on_hover_text("L'IA lit les badges du jeu (et l'export CSV des avis si tu le glisses ici) et en tire des tâches.").clicked() {
+                                    retours = Some(i);
+                                }
                             });
                             for b in &p.balance {
                                 ui.horizontal_wrapped(|ui| {
@@ -1269,6 +1302,17 @@ impl App {
                                         give = Some((i, b.clone()));
                                     }
                                     ui.label(RichText::new(b).small());
+                                });
+                            }
+                            if !p.retours.is_empty() {
+                                ui.label(RichText::new("Tâches tirées des retours des joueurs").strong().small());
+                            }
+                            for t in &p.retours {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("Donner aux agents").clicked() {
+                                        give = Some((i, format!("Retour des joueurs à corriger dans le jeu existant (ne reconstruis pas le reste) : {t}")));
+                                    }
+                                    ui.label(RichText::new(t).small());
                                 });
                             }
                         }
@@ -1284,9 +1328,12 @@ impl App {
         if let Some(i) = balance {
             self.ask_balance(i);
         }
+        if let Some(i) = retours {
+            self.ask_retours(i, None);
+        }
         if let Some((i, b)) = give {
             self.saved.current = i;
-            self.request = format!("Réglage d'équilibrage à appliquer au jeu existant (ne reconstruis pas le reste) : {b}");
+            self.request = if b.starts_with("Retour des joueurs") { b } else { format!("Réglage d'équilibrage à appliquer au jeu existant (ne reconstruis pas le reste) : {b}") };
             self.page = Page::Agents;
         }
         if let Some((i, universe)) = deep {
@@ -1321,6 +1368,23 @@ impl App {
         self.balance_busy = true;
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Balance(i, name, equilibrage::advise(&cfg, &context, &facts)));
+        });
+    }
+
+    /// Agent Retours des joueurs : avis (CSV glissé) + badges -> tâches, réponse dans Msg::Retours.
+    fn ask_retours(&mut self, i: usize, csv: Option<std::path::PathBuf>) {
+        if self.retours_busy {
+            return;
+        }
+        let Some(p) = self.saved.projects.get(i) else { return };
+        let stats = match &p.stats {
+            Some(Ok(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let (cfg, context, name, tx) = (self.saved.ai.clone(), p.context(), p.name.clone(), self.tx.clone());
+        self.retours_busy = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Retours(i, name, retours::analyse(&cfg, &context, stats.as_ref(), csv.as_deref())));
         });
     }
 

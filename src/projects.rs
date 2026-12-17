@@ -44,6 +44,8 @@ pub struct Project {
     pub references: Vec<crate::references::Reference>,
     /// Derniers réglages proposés par l'agent Équilibrage.
     pub balance: Vec<String>,
+    /// Dernières tâches tirées des retours des joueurs (retours.rs).
+    pub retours: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]

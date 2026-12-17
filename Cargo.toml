@@ -6,6 +6,7 @@ description = "Appli de bureau qui pilote Roblox Studio avec des agents IA gratu
 
 [dependencies]
 base64 = "0.22"
+csv = "1"
 eframe = "0.29"
 egui_extras = { version = "0.29", features = ["file", "http", "image"] }
 egui_plot = "0.29"
