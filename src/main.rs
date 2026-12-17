@@ -8,6 +8,7 @@ mod gameplan;
 mod evenements;
 mod equilibrage;
 mod monetisation;
+mod essai;
 mod mcp;
 mod modeles3d;
 mod projects;
@@ -101,6 +102,8 @@ pub enum Msg {
     /// Morceau gardé (ou erreur) / résultat d'une insertion depuis la bibliothèque.
     Saved(Result<bibliotheque::Piece, String>),
     Inserted(Result<String, String>),
+    /// Essai guidé : (étape essai::STEPS, résultat).
+    Essai(usize, Result<String, String>),
 }
 
 /// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
@@ -191,6 +194,9 @@ struct App {
     piece_name: String,
     library_filter: String,
     library_busy: bool,
+    /// Essai guidé (page Réglages) : résultat de chaque étape, None = pas encore faite.
+    essai: [Option<Result<String, String>>; essai::STEPS.len()],
+    essai_busy: bool,
 }
 
 impl App {
@@ -257,6 +263,8 @@ impl App {
             piece_name: String::new(),
             library_filter: String::new(),
             library_busy: false,
+            essai: Default::default(),
+            essai_busy: false,
         };
         app.refresh_all_stats();
         app
@@ -282,6 +290,11 @@ impl App {
                 }
             }
             Msg::PipelineEnd => self.agents_busy = false,
+            Msg::Essai(i, r) => {
+                self.essai_busy = r.is_ok() && i + 1 < essai::STEPS.len();
+                self.log.push((r.is_ok(), format!("Essai guidé, {} : {}", essai::STEPS[i].0, r.as_ref().unwrap_or_else(|e| e))));
+                self.essai[i] = Some(r);
+            }
             Msg::Place(Ok(v)) => {
                 if self.place.is_err() {
                     self.info(format!("Studio connecté : « {} »", v["place"].as_str().unwrap_or("?")));
@@ -1504,6 +1517,8 @@ impl App {
         page_title(ui, "Réglages", "Les IA des agents. Si celle choisie échoue, l'appli bascule toute seule sur les autres qui ont une clé.");
         let mut test = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.essai_card(ui);
+            ui.add_space(12.0);
             card(ui, |ui| {
                 egui::Grid::new("presets").num_columns(5).spacing([14.0, 10.0]).show(ui, |ui| {
                     for p in &ai::PRESETS {
@@ -1590,6 +1605,40 @@ impl App {
         if let Some((name, cfg)) = test {
             self.test_ai(name, cfg);
         }
+    }
+
+    /// Essai guidé : vérifie le MCP de Studio puis pose et joue un petit obby test.
+    fn essai_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.label(RichText::new("Essai guidé avec Studio").strong());
+            ui.label(RichText::new("Vérifie toute la chaîne : serveur MCP, Luau, construction d'un petit obby, puis une partie test. À faire sur une Baseplate vide.").color(MUTED).small());
+            ui.add_space(6.0);
+            for (i, (name, help)) in essai::STEPS.iter().enumerate() {
+                let (mark, color, detail) = match &self.essai[i] {
+                    Some(Ok(d)) => ("✔", GREEN, d.clone()),
+                    Some(Err(e)) => ("✖", RED, format!("{e}\n{help}")),
+                    None if self.essai_busy && (i == 0 || matches!(self.essai[i - 1], Some(Ok(_)))) => ("…", TEXT, String::new()),
+                    None => ("○", MUTED, String::new()),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(mark).color(color));
+                    ui.label(RichText::new(*name).color(color));
+                });
+                if !detail.is_empty() {
+                    ui.label(RichText::new(detail).color(MUTED).small());
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !self.essai_busy && primary_button(ui, "Lancer l'essai").clicked() {
+                    self.essai = Default::default();
+                    self.essai_busy = true;
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || essai::run(&tx));
+                }
+                ui.hyperlink_to("Doc : activer le MCP de Studio", "https://create.roblox.com/docs/studio/mcp");
+            });
+        });
     }
 
     fn page_library(&mut self, ui: &mut egui::Ui) {
