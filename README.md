@@ -2,7 +2,7 @@
 
 Appli de bureau en Rust qui crée des jeux Roblox avec des IA gratuites, directement dans Studio.
 
-- **Agents IA** : tu décris ton jeu, un chef de projet découpe le travail, puis les agents travaillent chacun à leur tour : Assets (modèles tout faits du Creator Store), Map, Données (sauvegarde DataStore, leaderstats), Économie (monnaie, boutique, game pass), Scripts, Interface et Son (musique et bruitages trouvés avec AssetService:SearchAudio). Chacun écrit son code Luau et l'envoie dans Studio. Les règles des agents Données et Économie reprennent [agency-agents](https://github.com/msitarzewski/agency-agents) (MIT). Si Studio renvoie une erreur, l'agent corrige une fois.
+- **Agents IA** : tu décris ton jeu, un chef de projet découpe le travail, puis les agents travaillent chacun à leur tour : Assets (modèles tout faits du Creator Store), Map, Données (sauvegarde DataStore, leaderstats), Économie (monnaie, boutique, game pass), Scripts, PNJ (personnages avec dialogues, quêtes et comportement : immobile, patrouille ou suivre), Interface et Son (musique et bruitages trouvés avec AssetService:SearchAudio). Chacun écrit son code Luau et l'envoie dans Studio. Les règles des agents Données et Économie reprennent [agency-agents](https://github.com/msitarzewski/agency-agents) (MIT). Si Studio renvoie une erreur, l'agent corrige une fois.
 - **Catalogue** : recherche dans le Creator Store (modèles, meshes, images, plugins) et insertion en un clic dans Studio.
 - **Mes jeux** : avancement de chaque jeu (Map, Interface, Scripts, Tests, Publication, coché automatiquement par les agents) et stats Roblox une fois publié (visites, joueurs en ligne, favoris, j'aime). Le bouton « Conseils d'équilibrage » demande à l'agent Équilibrage des réglages chiffrés (difficulté, prix, récompenses) tirés de ces stats ; « Donner aux agents » en fait une demande pour les agents.
 - **Studio** : tout passe par le serveur MCP officiel de Studio (agents, catalogue, pages Construire et Code, voyant de connexion), avec test automatique du jeu : l'agent lit les erreurs de la console et corrige. Plus besoin de plugin.
@@ -22,7 +22,7 @@ Choisis le jeu actif (la liste de « Mes jeux »). Chaque jeu garde, dans `%APPD
 - le **travail des agents** (tâche, résumé, code Luau, appliqué ou erreur), rangé par agent ;
 - le **chat** avec le chef.
 
-Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Assets, Map, Données, Économie, Scripts, Interface, Son, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
+Chat continu : chaque message va au chef, qui reçoit le plan, les décisions, l'arbre de la place et les derniers messages. Il répond lui-même ou confie des tâches aux agents (Assets, Map, Données, Économie, Scripts, PNJ, Interface, Son, Modèles 3D), qui construisent dans Studio comme sur la page Agents (avec correction automatique). Le résultat s'ajoute au chat et à la mémoire du jeu.
 
 **Nouveau jeu depuis une phrase** : en haut de la page Projet, tape « un obby dans l'espace » puis « Créer le jeu ». Le chef écrit la fiche de jeu ; tu la modifies si besoin, puis « Valider et tout construire » : les agents construisent tout le plan dans Studio et le jeu est testé.
 
