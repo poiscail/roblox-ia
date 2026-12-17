@@ -72,6 +72,10 @@ pub enum Msg {
     PlanSheet(usize, String, Result<String, String>),
 }
 
+/// Demande envoyée au chef quand le créateur valide le plan avec « Valider et tout construire ».
+const BUILD_ALL: &str = "Construis maintenant tout le jeu décrit dans le plan validé, en une fois : \
+    décor, interface et règles. Donne une tâche complète à chaque agent concerné.";
+
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Project,
@@ -111,6 +115,8 @@ struct App {
     catalog_busy: bool,
     // Jeux
     new_project: String,
+    /// Phrase du mode « nouveau jeu depuis une phrase ».
+    idea: String,
     /// Compte d'objets de la place ouverte, renvoyé par l'ordre « stats » du plugin.
     place: Option<serde_json::Value>,
     place_order: u64,
@@ -172,6 +178,7 @@ impl App {
             catalog: None,
             catalog_busy: false,
             new_project: String::new(),
+            idea: String::new(),
             place: None,
             place_order: 0,
             was_connected: false,
@@ -283,7 +290,7 @@ impl App {
                 match r {
                     Ok(sheet) => {
                         p.plan = sheet;
-                        p.add_chat("chef", "", "Voici la fiche de jeu, plus bas. Modifie-la ou demande-moi des changements, puis clique « Valider le plan » pour que les agents construisent.");
+                        p.add_chat("chef", "", "Voici la fiche de jeu, plus bas. Modifie-la ou demande-moi des changements, puis clique « Valider et tout construire » : les agents construisent tout et le jeu est testé.");
                     }
                     Err(e) => p.add_chat("chef", "", &format!("Je n'ai pas pu écrire le plan : {e}")),
                 }
@@ -568,9 +575,28 @@ impl App {
         });
     }
 
-    /// Envoie le message du chat au chef, avec la mémoire du jeu (dans un thread).
+    /// Envoie le message du chat au chef.
     fn send_chat(&mut self) {
         let text = self.chat_input.trim().to_string();
+        self.chat_input.clear();
+        self.ask_chef(text);
+    }
+
+    /// Mode « depuis une phrase » : crée le jeu, puis le chef écrit son plan à partir de la phrase.
+    fn game_from_idea(&mut self) {
+        let idea = self.idea.trim().to_string();
+        if idea.is_empty() {
+            return;
+        }
+        let name: String = idea.chars().take(40).collect();
+        self.saved.projects.push(Project::new(name.trim()));
+        self.saved.current = self.saved.projects.len() - 1;
+        self.idea.clear();
+        self.ask_chef(idea);
+    }
+
+    /// Message au chef pour le jeu actif, avec la mémoire du jeu (dans un thread).
+    fn ask_chef(&mut self, text: String) {
         let i = self.saved.current;
         let Some(p) = self.saved.projects.get_mut(i) else { return };
         if text.is_empty() {
@@ -579,7 +605,6 @@ impl App {
         // Plan pas encore validé : le message sert à écrire la fiche de jeu, rien n'est construit.
         if !p.plan_ok() {
             p.add_chat("user", "", &text);
-            self.chat_input.clear();
             self.agents_busy = true;
             let (name, plan, cfg, tx) = (p.name.clone(), p.plan.clone(), self.saved.ai.clone(), self.tx.clone());
             std::thread::spawn(move || {
@@ -591,7 +616,6 @@ impl App {
         let context = p.context();
         let (name, old_tree) = (p.name.clone(), p.place_tree.clone());
         p.add_chat("user", "", &text);
-        self.chat_input.clear();
         self.agents_busy = true;
         self.run_project = i;
         self.agent_state = Default::default();
@@ -629,10 +653,17 @@ impl App {
             });
             ui.label(RichText::new("(ajoute ou importe des jeux dans Mes jeux)").color(MUTED).small());
         });
+        ui.horizontal(|ui| {
+            let r = ui.add_enabled(!self.agents_busy, egui::TextEdit::singleline(&mut self.idea).desired_width(420.0).hint_text("Nouveau jeu en une phrase : « un obby dans l'espace »"));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !self.agents_busy && (secondary_button(ui, "Créer le jeu").clicked() || enter) {
+                self.game_from_idea();
+            }
+        });
         ui.add_space(8.0);
         let busy = self.agents_busy;
         let tree_busy = self.tree_busy;
-        let (mut send, mut refresh, mut skeleton) = (false, false, false);
+        let (mut send, mut refresh, mut skeleton, mut build_all) = (false, false, false, false);
         let Some(p) = self.saved.projects.get_mut(self.saved.current) else { return };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Chat
@@ -692,9 +723,16 @@ impl App {
                 });
                 ui.add_enabled(!busy, egui::TextEdit::multiline(&mut p.plan).desired_rows(6).desired_width(f32::INFINITY).hint_text("Genre, boucle de jeu, écrans, objets, règles…"));
                 ui.horizontal(|ui| {
-                    if !busy && !p.plan_ok() && !p.plan.trim().is_empty() && primary_button(ui, "Valider le plan").clicked() {
-                        p.plan_validated = p.plan.clone();
-                        p.add_chat("chef", "", "Plan validé. Dis-moi quoi construire en premier.");
+                    if !busy && !p.plan_ok() && !p.plan.trim().is_empty() {
+                        // Mode « depuis une phrase » : un clic, et tout le plan se construit puis se teste.
+                        if primary_button(ui, "Valider et tout construire").clicked() {
+                            p.plan_validated = p.plan.clone();
+                            build_all = true;
+                        }
+                        if secondary_button(ui, "Valider seulement").clicked() {
+                            p.plan_validated = p.plan.clone();
+                            p.add_chat("chef", "", "Plan validé. Dis-moi quoi construire en premier.");
+                        }
                     }
                     if let Some(t) = gameplan::template(&p.template).filter(|_| p.plan_ok() && !busy) {
                         if secondary_button(ui, &format!("Poser le squelette {} dans Studio", t.name)).clicked() {
@@ -791,6 +829,9 @@ impl App {
         }
         if skeleton {
             self.place_skeleton();
+        }
+        if build_all {
+            self.ask_chef(BUILD_ALL.into());
         }
     }
 
