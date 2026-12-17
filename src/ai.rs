@@ -23,6 +23,9 @@ pub struct AiConfig {
     /// Clé de chaque service (nom du preset → clé), pour la bascule automatique.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
+    /// false (par défaut) : l'appli prend toute seule la meilleure IA qui a une clé.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 impl Default for AiConfig {
@@ -43,7 +46,7 @@ pub struct Preset {
 
 impl Preset {
     pub fn config(&self) -> AiConfig {
-        AiConfig { url: self.url.into(), key: String::new(), model: self.model.into(), keys: BTreeMap::new() }
+        AiConfig { url: self.url.into(), key: String::new(), model: self.model.into(), keys: BTreeMap::new(), manual: false }
     }
 }
 
@@ -422,8 +425,23 @@ fn chat_uncached(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     Err(errors.join(" | "))
 }
 
-/// L'IA choisie, puis chaque service qui a une clé, puis Pollinations (sans clé) en dernier.
+/// Ordre du choix automatique : la meilleure qualité d'abord, puis la vitesse.
+const BEST_FIRST: [&str; 6] = ["Gemini", "Groq", "Cerebras", "OpenRouter", "Ollama", "Pollinations"];
+
+/// Mode auto : les services qui ont une clé (et Ollama s'il tourne), du meilleur au moins bon,
+/// puis Pollinations. Mode manuel ou adresse perso : l'IA choisie, puis les autres qui ont une clé.
 pub fn candidates(cfg: &AiConfig) -> Vec<AiConfig> {
+    if !cfg.manual && PRESETS.iter().any(|p| p.url == cfg.url) {
+        return BEST_FIRST
+            .iter()
+            .filter_map(|n| PRESETS.iter().find(|p| p.name == *n))
+            .filter_map(|p| {
+                let key = cfg.keys.get(p.name).map(|k| k.trim().to_string()).unwrap_or_default();
+                let usable = if p.needs_key { !key.is_empty() } else { p.name != "Ollama" || ollama_running() };
+                usable.then(|| AiConfig { key, ..p.config() })
+            })
+            .collect();
+    }
     let mut main = cfg.clone();
     if main.key.trim().is_empty() {
         if let Some(p) = PRESETS.iter().find(|p| p.url == main.url) {
@@ -470,6 +488,56 @@ fn retry_after(err: &str) -> u64 {
         .min(90)
 }
 
+/// Ollama répond-il sur ce PC ? (vérifié une fois par lancement de l'appli)
+fn ollama_running() -> bool {
+    static UP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UP.get_or_init(|| {
+        "127.0.0.1:11434".parse().is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok())
+    })
+}
+
+/// Modèle trouvé dans la liste à jour d'un service (adresse → modèle), quand celui prévu a disparu.
+fn models_found() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Le service dit que le modèle n'existe pas (ou plus).
+fn model_gone(e: &str) -> bool {
+    let e = e.to_lowercase();
+    (e.starts_with("http 400") || e.starts_with("http 404"))
+        && (e.contains("model_not_found") || e.contains("does not exist") || e.contains("invalid model") || e.contains("not a valid model") || e.contains("model") && e.contains("not found"))
+}
+
+/// Préférences pour choisir dans une liste de modèles : les gros modèles récents d'abord.
+const MODEL_PREFS: [&str; 12] = [
+    "gpt-oss-120b", "llama-4-maverick", "qwen3-coder", "qwen-3", "qwen3", "llama-3.3-70b", "gemini-2.5-flash", "gemini-flash", "deepseek", "gemma", "llama", "gpt-oss",
+];
+
+/// Lit la liste à jour des modèles du service (format OpenAI `/models`) et prend le meilleur.
+fn best_model(cfg: &AiConfig) -> Option<String> {
+    if cfg.url.contains("pollinations") {
+        return pollinations_model();
+    }
+    let url = format!("{}/models", cfg.url.trim_end_matches("/chat/completions"));
+    let mut req = ureq::get(&url).timeout(Duration::from_secs(20));
+    if !cfg.key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.key.trim()));
+    }
+    let v: Value = req.call().ok()?.into_json().ok()?;
+    let skip = ["whisper", "tts", "embed", "guard", "audio", "image", "moderation", "vision", "playai", "orpheus", "transcribe"];
+    let ids: Vec<String> = v["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .map(|id| id.trim_start_matches("models/").to_string())
+        .filter(|id| !skip.iter().any(|s| id.to_lowercase().contains(s)))
+        .filter(|id| !cfg.url.contains("openrouter") || id.ends_with(":free"))
+        .filter(|id| *id != cfg.model)
+        .collect();
+    MODEL_PREFS.iter().find_map(|p| ids.iter().find(|id| id.to_lowercase().contains(p))).or(ids.first()).cloned()
+}
+
 /// Un appel, avec des erreurs lisibles (clé manquante ou refusée, Ollama éteint)
 /// et, pour Pollinations, un nouveau modèle gratuit si l'ancien n'existe plus.
 pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
@@ -477,15 +545,25 @@ pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     if let Some(p) = preset.filter(|p| p.needs_key && cfg.key.trim().is_empty()) {
         return Err(format!("clé manquante : colle ta clé gratuite {} dans Réglages (à créer sur {})", p.name, p.key_url));
     }
+    let found = models_found().lock().ok().and_then(|m| m.get(&cfg.url).cloned());
+    let cfg = &AiConfig { model: found.unwrap_or_else(|| cfg.model.clone()), ..cfg.clone() };
     match chat_raw(cfg, messages) {
-        Err(e) if cfg.url.contains("pollinations") && e.contains("Invalid model") => {
-            // Le modèle sauvé n'existe plus : on prend celui de la liste à jour.
-            let r = match pollinations_model().filter(|m| *m != cfg.model) {
-                Some(model) => chat_raw(&AiConfig { model, ..cfg.clone() }, messages),
+        Err(e) if model_gone(&e) => {
+            // Le modèle n'existe plus : on prend le meilleur de la liste à jour du service, et on le retient.
+            let r = match best_model(cfg) {
+                Some(model) => {
+                    let r = chat_raw(&AiConfig { model: model.clone(), ..cfg.clone() }, messages);
+                    if r.is_ok() {
+                        if let Ok(mut m) = models_found().lock() {
+                            m.insert(cfg.url.clone(), model);
+                        }
+                    }
+                    r
+                }
                 None => Err(e),
             };
             // Même le modèle de leur liste est refusé : panne chez Pollinations.
-            r.map_err(|e| if e.contains("Invalid model") { POLLINATIONS_DOWN.to_string() } else { e })
+            r.map_err(|e| if cfg.url.contains("pollinations") && e.contains("Invalid model") { POLLINATIONS_DOWN.to_string() } else { e })
         }
         Err(e) => Err(match preset {
             Some(p) if p.needs_key && (e.starts_with("HTTP 401") || e.starts_with("HTTP 403") || e.contains("Authorization")) => {
@@ -920,7 +998,7 @@ mod tests {
 
     #[test]
     fn fallback_order() {
-        let mut cfg = AiConfig { url: PRESETS[1].url.into(), ..AiConfig::default() };
+        let mut cfg = AiConfig { url: PRESETS[1].url.into(), manual: true, ..AiConfig::default() };
         cfg.keys.insert("Groq".into(), "g".into());
         cfg.keys.insert("OpenRouter".into(), "o".into());
         cfg.keys.insert("Gemini".into(), " ".into());
@@ -928,6 +1006,18 @@ mod tests {
         let names: Vec<&str> = c.iter().map(|c| PRESETS.iter().find(|p| p.url == c.url).unwrap().name).collect();
         assert_eq!(names, ["Groq", "OpenRouter", "Pollinations"]);
         assert_eq!(c[0].key, "g", "clé du service choisi reprise de la liste");
+        // Auto : du meilleur au moins bon, seulement ceux qui ont une clé.
+        cfg.manual = false;
+        let names: Vec<String> = candidates(&cfg).iter().map(|c| PRESETS.iter().find(|p| p.url == c.url).unwrap().name.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != "Ollama").collect();
+        assert_eq!(names, ["Groq", "OpenRouter", "Pollinations"]);
+    }
+
+    #[test]
+    fn gone_model_is_detected() {
+        assert!(model_gone(r#"HTTP 404 : {"error":{"message":"The model `x` does not exist","code":"model_not_found"}}"#));
+        assert!(model_gone(r#"HTTP 400 : {"error":{"message":"Invalid model or alias"}}"#));
+        assert!(!model_gone("HTTP 401 : Invalid API Key"));
     }
 
     #[test]
