@@ -796,16 +796,19 @@ impl App {
         if let Some(plan) = &mut self.plan {
             card(ui, |ui| {
                 ui.label(RichText::new("Plan du chef : modifie, vide ou ajoute une tâche, puis construis.").strong());
-                egui::Grid::new("plan").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
-                    for (agent, task) in ai::AGENTS.iter().zip(plan.iter_mut()) {
-                        ui.label(RichText::new(agent.name).color(VIOLET).strong());
-                        ui.add(egui::TextEdit::multiline(task).desired_rows(2).desired_width(ui.available_width() - 90.0).hint_text("vide = cet agent ne fait rien"));
+                // Une ligne par agent : nom à largeur fixe, puis la tâche sur toute la largeur restante
+                // (dans une Grid, le champ n'avait presque pas de place : une lettre par ligne).
+                for (agent, task) in ai::AGENTS.iter().zip(plan.iter_mut()) {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(agent.name).color(VIOLET).strong()));
+                        let w = (ui.available_width() - 70.0).max(200.0);
+                        ui.add(egui::TextEdit::multiline(task).desired_rows(2).desired_width(w).hint_text("vide = cet agent ne fait rien"));
                         if ui.small_button("Vider").clicked() {
                             task.clear();
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Construire").clicked() {
                         go = Some(Some(plan.clone()));
