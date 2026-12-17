@@ -479,8 +479,13 @@ pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
     }
     match chat_raw(cfg, messages) {
         Err(e) if cfg.url.contains("pollinations") && e.contains("Invalid model") => {
-            let model = pollinations_model().ok_or(e)?;
-            chat_raw(&AiConfig { model, ..cfg.clone() }, messages)
+            // Le modèle sauvé n'existe plus : on prend celui de la liste à jour.
+            let r = match pollinations_model().filter(|m| *m != cfg.model) {
+                Some(model) => chat_raw(&AiConfig { model, ..cfg.clone() }, messages),
+                None => Err(e),
+            };
+            // Même le modèle de leur liste est refusé : panne chez Pollinations.
+            r.map_err(|e| if e.contains("Invalid model") { POLLINATIONS_DOWN.to_string() } else { e })
         }
         Err(e) => Err(match preset {
             Some(p) if p.needs_key && (e.starts_with("HTTP 401") || e.starts_with("HTTP 403") || e.contains("Authorization")) => {
@@ -494,6 +499,9 @@ pub fn chat_once(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
         ok => ok,
     }
 }
+
+const POLLINATIONS_DOWN: &str = "Pollinations sans clé est en panne de leur côté (pas dans l'appli). \
+    Colle une clé gratuite Groq (https://console.groq.com/keys) ou Gemini (https://aistudio.google.com/apikey) dans Réglages.";
 
 /// Premier modèle gratuit (sans clé) de la liste à jour de Pollinations.
 fn pollinations_model() -> Option<String> {
