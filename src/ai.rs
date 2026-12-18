@@ -447,10 +447,12 @@ fn chat_uncached(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
 const BEST_FIRST: [&str; 8] = ["Gemini", "Qwen", "Groq", "Z.ai", "Cerebras", "OpenRouter", "Ollama", "Pollinations"];
 
 /// Mode auto : les services qui ont une clé (et Ollama s'il tourne), du meilleur au moins bon,
-/// puis Pollinations. Mode manuel ou adresse perso : l'IA choisie, puis les autres qui ont une clé.
+/// ceux qui ont encore des jetons d'abord (voir quota::rank), ceux en pause à la fin
+/// (celui qui revient le plus vite en dernier : c'est lui qu'on attend).
+/// Mode manuel ou adresse perso : l'IA choisie, puis les autres qui ont une clé.
 pub fn candidates(cfg: &AiConfig) -> Vec<AiConfig> {
     if !cfg.manual && PRESETS.iter().any(|p| p.url == cfg.url) {
-        return BEST_FIRST
+        let mut list: Vec<AiConfig> = BEST_FIRST
             .iter()
             .filter_map(|n| PRESETS.iter().find(|p| p.name == *n))
             .filter_map(|p| {
@@ -459,6 +461,12 @@ pub fn candidates(cfg: &AiConfig) -> Vec<AiConfig> {
                 usable.then(|| AiConfig { key, ..p.config() })
             })
             .collect();
+        // Tri stable : à rang égal, l'ordre de qualité est gardé.
+        list.sort_by_key(|c| {
+            let q = crate::quota::get(&c.url);
+            (q.rank(), std::cmp::Reverse(q.wait_secs()))
+        });
+        return list;
     }
     let mut main = cfg.clone();
     if main.key.trim().is_empty() {
@@ -1029,6 +1037,11 @@ mod tests {
         let names: Vec<String> = candidates(&cfg).iter().map(|c| PRESETS.iter().find(|p| p.url == c.url).unwrap().name.to_string()).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != "Ollama").collect();
         assert_eq!(names, ["Groq", "OpenRouter", "Pollinations"]);
+        // Groq n'a plus de jetons : OpenRouter passe devant, Groq va à la fin.
+        crate::quota::record_limit(PRESETS[1].url, 60);
+        let names: Vec<String> = candidates(&cfg).iter().map(|c| PRESETS.iter().find(|p| p.url == c.url).unwrap().name.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != "Ollama").collect();
+        assert_eq!(names, ["OpenRouter", "Pollinations", "Groq"]);
     }
 
     #[test]

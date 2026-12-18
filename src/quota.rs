@@ -22,16 +22,34 @@ pub struct Quota {
     /// Requêtes restantes et plafond, quand le service les donne.
     pub remaining: Option<u64>,
     pub limit: Option<u64>,
+    /// Jetons restants et plafond (Groq, Cerebras : x-ratelimit-*-tokens).
+    pub tokens_left: Option<u64>,
+    pub tokens_limit: Option<u64>,
     /// Service bloqué jusqu'à cette heure (secondes Unix) : limite atteinte.
     pub blocked_until: u64,
 }
 
 impl Quota {
-    /// Part restante (0 à 1) si le plafond est connu.
+    /// Part restante (0 à 1) si le plafond est connu : la plus petite entre requêtes et jetons.
     pub fn fraction(&self) -> Option<f32> {
-        match (self.remaining, self.limit) {
+        let part = |r: Option<u64>, l: Option<u64>| match (r, l) {
             (Some(r), Some(l)) if l > 0 => Some((r as f32 / l as f32).clamp(0.0, 1.0)),
             _ => None,
+        };
+        match (part(self.remaining, self.limit), part(self.tokens_left, self.tokens_limit)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Rang pour le choix automatique : 0 = assez de jetons, 1 = presque vide (< 10 %), 2 = en pause.
+    pub fn rank(&self) -> u8 {
+        if self.wait_secs() > 0 {
+            2
+        } else if self.fraction().is_some_and(|f| f < 0.1) {
+            1
+        } else {
+            0
         }
     }
 
@@ -90,18 +108,32 @@ pub fn record_ok(url: &str, header: impl Fn(&str) -> Option<String>) {
     let remaining = num("x-ratelimit-remaining-requests").or_else(|| num("x-ratelimit-remaining-requests-day"));
     let limit = num("x-ratelimit-limit-requests").or_else(|| num("x-ratelimit-limit-requests-day"));
     let reset = header("x-ratelimit-reset-requests").and_then(|v| parse_duration(&v));
+    let tokens = num("x-ratelimit-remaining-tokens").or_else(|| num("x-ratelimit-remaining-tokens-day"));
+    let tokens_limit = num("x-ratelimit-limit-tokens").or_else(|| num("x-ratelimit-limit-tokens-day"));
+    let tokens_reset = header("x-ratelimit-reset-tokens").and_then(|v| parse_duration(&v));
     with(url, |q| {
         q.used_today += 1;
         if remaining.is_some() {
             (q.remaining, q.limit) = (remaining, limit.or(q.limit));
         }
-        q.blocked_until = match (remaining, reset) {
-            // Plus rien pour aujourd'hui : on le saute jusqu'à la remise à zéro.
-            (Some(0), Some(r)) => now() + r,
+        if tokens.is_some() {
+            (q.tokens_left, q.tokens_limit) = (tokens, tokens_limit.or(q.tokens_limit));
+        }
+        // Plus de requêtes ou plus de jetons : on le saute jusqu'à la remise à zéro.
+        let req = match (remaining, reset) {
+            (Some(0), Some(r)) => r,
             _ => 0,
         };
+        let tok = match (tokens, tokens_reset) {
+            (Some(t), Some(r)) if t < MIN_TOKENS => r,
+            _ => 0,
+        };
+        q.blocked_until = if req.max(tok) > 0 { now() + req.max(tok) } else { 0 };
     });
 }
+
+/// En dessous, une réponse du chef ne passe plus (prompt + arbre de la place + réponse).
+const MIN_TOKENS: u64 = 2_000;
 
 /// Une limite atteinte (429/402) : le service est sauté pendant `secs` secondes.
 pub fn record_limit(url: &str, secs: u64) {
@@ -174,6 +206,23 @@ mod tests {
         });
         assert!(is_blocked(url));
         assert_eq!(get(url).fraction(), Some(0.0));
+    }
+
+    #[test]
+    fn tokens_count_too() {
+        let url = "test://tokens";
+        record_ok(url, |n| match n {
+            "x-ratelimit-remaining-requests" => Some("900".into()),
+            "x-ratelimit-limit-requests" => Some("1000".into()),
+            "x-ratelimit-remaining-tokens" => Some("500".into()),
+            "x-ratelimit-limit-tokens" => Some("12000".into()),
+            "x-ratelimit-reset-tokens" => Some("20s".into()),
+            _ => None,
+        });
+        let q = get(url);
+        assert!(q.fraction().unwrap() < 0.05, "la jauge suit les jetons quand ils sont plus bas");
+        assert!(q.wait_secs() > 0 && q.rank() == 2, "presque plus de jetons : en pause");
+        assert_eq!(get("test://neuf").rank(), 0);
     }
 
     #[test]
