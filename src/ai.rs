@@ -3,7 +3,7 @@
 //! écrit du Luau qui part directement dans Studio. En cas d'erreur, l'agent corrige une fois.
 //!
 //! Toute IA au format OpenAI (`/chat/completions`) marche : Pollinations (gratuit sans clé),
-//! Groq, Gemini, OpenRouter (clé gratuite), Cerebras (essai), Ollama (local).
+//! Groq, Gemini, OpenRouter, Z.ai/GLM (clé gratuite), Qwen et Cerebras (essai), Ollama (local).
 //! Si l'IA choisie échoue, on bascule sur les autres qui ont une clé, puis Pollinations.
 
 use crate::mcp::Mcp;
@@ -50,7 +50,7 @@ impl Preset {
     }
 }
 
-pub const PRESETS: [Preset; 6] = [
+pub const PRESETS: [Preset; 8] = [
     Preset {
         name: "Pollinations",
         url: "https://text.pollinations.ai/openai",
@@ -83,6 +83,24 @@ pub const PRESETS: [Preset; 6] = [
         help: "Clé gratuite sur openrouter.ai, modèles « :free » (20 req/min, 50 par jour).",
         needs_key: true,
         key_url: "https://openrouter.ai/keys",
+    },
+    // IA chinoises. Gardées : celles qu'on peut ouvrir sans numéro chinois.
+    // Écartées : DeepSeek et Kimi (payants), SiliconFlow et ModelScope (numéro ou identité chinoise).
+    Preset {
+        name: "Z.ai",
+        url: "https://api.z.ai/api/paas/v4/chat/completions",
+        model: "glm-4.7-flash",
+        help: "IA chinoise GLM (Zhipu), gratuite sans limite de durée : clé sur z.ai. Une requête à la fois.",
+        needs_key: true,
+        key_url: "https://z.ai/manage-apikey/apikey-list",
+    },
+    Preset {
+        name: "Qwen",
+        url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
+        model: "qwen3-coder-plus",
+        help: "IA chinoise d'Alibaba, bonne en code : 1 million de jetons gratuits par modèle pendant 90 jours (compte Alibaba Cloud vérifié, région Singapour).",
+        needs_key: true,
+        key_url: "https://modelstudio.console.alibabacloud.com/?tab=dashboard#/api-key",
     },
     Preset {
         name: "Cerebras",
@@ -426,7 +444,7 @@ fn chat_uncached(cfg: &AiConfig, messages: &[Value]) -> Result<String, String> {
 }
 
 /// Ordre du choix automatique : la meilleure qualité d'abord, puis la vitesse.
-const BEST_FIRST: [&str; 6] = ["Gemini", "Groq", "Cerebras", "OpenRouter", "Ollama", "Pollinations"];
+const BEST_FIRST: [&str; 8] = ["Gemini", "Qwen", "Groq", "Z.ai", "Cerebras", "OpenRouter", "Ollama", "Pollinations"];
 
 /// Mode auto : les services qui ont une clé (et Ollama s'il tourne), du meilleur au moins bon,
 /// puis Pollinations. Mode manuel ou adresse perso : l'IA choisie, puis les autres qui ont une clé.
@@ -510,8 +528,8 @@ fn model_gone(e: &str) -> bool {
 }
 
 /// Préférences pour choisir dans une liste de modèles : les gros modèles récents d'abord.
-const MODEL_PREFS: [&str; 12] = [
-    "gpt-oss-120b", "llama-4-maverick", "qwen3-coder", "qwen-3", "qwen3", "llama-3.3-70b", "gemini-2.5-flash", "gemini-flash", "deepseek", "gemma", "llama", "gpt-oss",
+const MODEL_PREFS: [&str; 13] = [
+    "gpt-oss-120b", "glm-4.5-flash", "llama-4-maverick", "qwen3-coder", "qwen-3", "qwen3", "llama-3.3-70b", "gemini-2.5-flash", "gemini-flash", "deepseek", "gemma", "llama", "gpt-oss",
 ];
 
 /// Lit la liste à jour des modèles du service (format OpenAI `/models`) et prend le meilleur.

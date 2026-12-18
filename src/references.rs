@@ -21,10 +21,11 @@ pub struct Reference {
 }
 
 /// Modèle qui voit les images, pour chaque service (nom du preset de ai::PRESETS).
-const VISION: [(&str, &str); 3] = [
+const VISION: [(&str, &str); 4] = [
     ("Gemini", "gemini-2.5-flash"),
     ("Groq", "qwen/qwen3.8-27b"),
     ("OpenRouter", "google/gemma-4-31b-it:free"),
+    ("Z.ai", "glm-4.6v-flash"),
 ];
 
 const PROMPT: &str = "Cette image est une capture d'un jeu que le créateur aime. Décris son STYLE pour qu'on le \
