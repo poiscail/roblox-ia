@@ -40,11 +40,14 @@ const OLD_PLUGIN_FILE: &str = "RobloxIA.lua";
 const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 const YELLOW: Color32 = Color32::from_rgb(251, 191, 36);
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
+/// Fenêtre assez haute pour la grande carte d'état du menu (sinon carte réduite, le menu garde la place).
+const TALL: f32 = 820.0;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            // Plein écran au départ : une taille fixe (1280×800) dépassait des petits écrans (1366×768).
+            .with_maximized(true)
             .with_min_inner_size([640.0, 480.0])
             .with_title("Roblox IA"),
         ..Default::default()
@@ -711,15 +714,15 @@ impl App {
         ui.add_space(20.0);
 
         // Le menu défile si la fenêtre est trop basse pour toutes les pages.
-        egui::ScrollArea::vertical().max_height((ui.available_height() - if ui.ctx().screen_rect().height() >= 700.0 { 150.0 } else { 70.0 }).max(120.0)).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height((ui.available_height() - if ui.ctx().screen_rect().height() >= TALL { 150.0 } else { 90.0 }).max(120.0)).show(ui, |ui| {
             for (page, icon, label) in [
                 (Page::Project, "📁", "Projet"),
-                (Page::Agents, "🤖", "Agents IA"),
-                (Page::Models, "◆", "Modèles 3D"),
+                (Page::Agents, "✨", "Agents IA"),
+                (Page::Models, "🎨", "Modèles 3D"),
                 (Page::Translate, "🌐", "Traduction"),
                 (Page::Events, "🎉", "Événements"),
-                (Page::Catalog, "🛒", "Catalogue"),
-                (Page::Dashboard, "🗂", "Tableau de bord"),
+                (Page::Catalog, "🏪", "Catalogue"),
+                (Page::Dashboard, "📋", "Tableau de bord"),
                 (Page::Games, "📊", "Mes jeux"),
                 (Page::History, "🕘", "Historique"),
                 (Page::Check, "🛡", "Sécurité et perf"),
@@ -738,7 +741,7 @@ impl App {
         });
 
         // Pousse la carte d'état en bas du menu.
-        let card_h = if ui.ctx().screen_rect().height() >= 700.0 { 140.0 } else { 60.0 };
+        let card_h = if ui.ctx().screen_rect().height() >= TALL { 140.0 } else { 80.0 };
         ui.add_space((ui.available_height() - card_h).max(0.0));
         let (dot, title, detail) = match &self.place {
             Ok(v) => (GREEN, "Studio connecté", v["place"].as_str().unwrap_or("?").to_string()),
@@ -750,7 +753,7 @@ impl App {
                 ui.label(RichText::new(title).strong());
             });
             // Fenêtre basse : carte réduite, pour laisser la place au menu.
-            if ui.ctx().screen_rect().height() >= 700.0 {
+            if ui.ctx().screen_rect().height() >= TALL {
                 ui.label(RichText::new(detail).color(MUTED).small());
                 ui.label(RichText::new("Via le serveur MCP officiel de Studio").color(BLUE).small());
             }
@@ -2081,7 +2084,7 @@ impl App {
                     if ui.radio(pick == i, RichText::new(ev.name).strong()).clicked() {
                         self.event_pick = Some(i);
                     }
-                    ui.label(RichText::new(format!("{} → {} · {when}", evenements::fmt_day(start), evenements::fmt_day(end))).color(MUTED));
+                    ui.label(RichText::new(format!("{} au {} · {when}", evenements::fmt_day(start), evenements::fmt_day(end))).color(MUTED));
                 });
             }
             ui.add_space(8.0);
@@ -2219,8 +2222,10 @@ impl App {
                 for (i, p) in self.saved.projects.iter().enumerate() {
                     let name = if self.saved.current == i { format!("★ {}", p.name) } else { p.name.clone() };
                     ui.label(RichText::new(name).strong());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::ProgressBar::new(p.progress()).desired_width(fit(ui, 110.0)).fill(VIOLET));
+                    // Largeur fixe : dans une grille, la place libre est presque nulle au premier affichage
+                    // (la barre devenait un rond et le % passait à la ligne). Le tableau défile de côté.
+                    ui.horizontal(|ui| {
+                        ui.add(egui::ProgressBar::new(p.progress()).desired_width(110.0).fill(VIOLET));
                         ui.label(format!("{:.0} %", p.progress() * 100.0));
                     });
                     match stats[i] {
@@ -2400,7 +2405,7 @@ impl App {
                             let (cfg, scripts, issues, tx, name) = (self.saved.ai.clone(), self.scripts.clone(), list.clone(), tx.clone(), name.clone());
                             std::thread::spawn(move || {
                                 let Some(m) = connect_studio(&tx) else {
-                                    let _ = tx.send(Msg::SecurityFixed(vec!["✘ Studio n'est pas connecté".into()]));
+                                    let _ = tx.send(Msg::SecurityFixed(vec!["✖ Studio n'est pas connecté".into()]));
                                     return;
                                 };
                                 let (log, backup) = securite::fix_all(&cfg, &m, &scripts, &issues);

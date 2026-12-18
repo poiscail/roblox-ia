@@ -56,7 +56,7 @@ pub fn alerts(history: &[Snapshot]) -> Vec<String> {
     }
     if let [.., a, b] = history {
         if b.favorites < a.favorites {
-            out.push(format!("Favoris en baisse : {} → {}.", fmt_num(a.favorites), fmt_num(b.favorites)));
+            out.push(format!("Favoris en baisse : de {} à {}.", fmt_num(a.favorites), fmt_num(b.favorites)));
         }
         let peak = history.iter().rev().take(7).map(|s| s.playing).max().unwrap_or(0);
         if b.playing == 0 && peak >= 5 {
