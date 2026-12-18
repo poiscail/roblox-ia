@@ -1735,7 +1735,7 @@ impl App {
                 ui.label(RichText::new(if self.saved.ai.manual {
                     "Clique « Utiliser » sur l'IA voulue. Si elle échoue, l'appli bascule sur les autres qui ont une clé."
                 } else {
-                    "Automatique : l'appli prend la meilleure IA qui a une clé (Gemini, puis Groq, Cerebras, OpenRouter, Ollama s'il tourne, Pollinations), avec le modèle à jour, et bascule toute seule si elle échoue. Colle juste tes clés gratuites."
+                    "Automatique : l'appli prend la meilleure IA qui a une clé (Gemini, puis Qwen, Groq, Z.ai, Cerebras, OpenRouter, Ollama s'il tourne, Pollinations), avec le modèle à jour, et bascule toute seule si elle échoue. Colle juste tes clés gratuites."
                 }).color(MUTED).small());
                 ui.add_space(8.0);
                 // Une IA par bloc (nom et aide, puis clé et boutons qui reviennent à la ligne si la fenêtre est étroite).
