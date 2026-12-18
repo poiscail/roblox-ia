@@ -138,7 +138,7 @@ pub fn fix_all(cfg: &AiConfig, mcp: &Mcp, scripts: &[Script], issues: &[Issue]) 
         }
         match fix_source(cfg, s, &mine).and_then(|code| mcp.run_luau(&set_source_luau(&s.path, &code))) {
             Ok(out) => log.push(format!("✔ {out}")),
-            Err(e) => log.push(format!("✘ {} : {e}", s.path)),
+            Err(e) => log.push(format!("✖ {} : {e}", s.path)),
         }
     }
     (log, backup)

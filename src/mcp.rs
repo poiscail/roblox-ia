@@ -53,7 +53,11 @@ impl Mcp {
             let out = mcp.call("list_roblox_studios", Map::new())?;
             mcp.studio_id = serde_json::from_str::<Value>(&out).ok().as_ref().and_then(find_id);
             if mcp.studio_id.is_none() {
-                return Err(format!("aucun Studio ouvert trouvé par le serveur MCP : {out}"));
+                return Err(if out.contains("[]") {
+                    "ouvre Roblox Studio (avec une place) pour que l'appli s'y connecte".to_string()
+                } else {
+                    format!("aucun Studio ouvert trouvé par le serveur MCP : {out}")
+                });
             }
         }
         Ok(mcp)
