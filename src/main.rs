@@ -788,7 +788,7 @@ impl App {
             });
             ui.horizontal_wrapped(|ui| {
                 let first = ai::candidates(&self.saved.ai).into_iter().next().unwrap_or_else(|| self.saved.ai.clone());
-                let how = if self.saved.ai.manual { "choisie dans Réglages" } else { "choisie toute seule, la meilleure qui a une clé" };
+                let how = if self.saved.ai.manual { "choisie dans Réglages" } else { "choisie toute seule, la meilleure qui a encore des jetons" };
                 ui.label(RichText::new(format!("IA : {} ({how}).", short_host(&first.url))).color(MUTED).small());
                 quota_gauge(ui, &first.url);
             });
@@ -2644,7 +2644,7 @@ fn quota_gauge(ui: &mut egui::Ui, url: &str) {
         let color = if f < 0.1 { RED } else if f < 0.3 { YELLOW } else { GREEN };
         let text = format!("{} / {}", q.remaining.unwrap_or(0), q.limit.unwrap_or(0));
         ui.add(egui::ProgressBar::new(f).desired_width(fit(ui, 120.0)).fill(color).text(text))
-            .on_hover_text("Requêtes restantes aujourd'hui");
+            .on_hover_text("Requêtes restantes aujourd'hui (ou jetons, s'ils sont plus bas)");
     } else {
         ui.label(RichText::new(format!("{} appel(s) aujourd'hui", q.used_today)).color(MUTED).small());
     }
