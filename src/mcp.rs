@@ -50,8 +50,17 @@ impl Mcp {
         let mut mcp = Self { rt, client, tools, studio_id: None };
         // Serveur intégré : chaque outil demande quel Studio viser.
         if mcp.find(&["list_roblox_studios"]).is_some() {
-            let out = mcp.call("list_roblox_studios", Map::new())?;
-            mcp.studio_id = serde_json::from_str::<Value>(&out).ok().as_ref().and_then(find_id);
+            // Juste après le lancement de mcp.bat, Studio n'est pas encore relié au serveur :
+            // la première liste est vide ({"studios":[]}). On réessaie quelques secondes.
+            let mut out = String::new();
+            for _ in 0..8 {
+                out = mcp.call("list_roblox_studios", Map::new())?;
+                mcp.studio_id = serde_json::from_str::<Value>(&out).ok().as_ref().and_then(find_id);
+                if mcp.studio_id.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
             if mcp.studio_id.is_none() {
                 return Err(if out.contains("[]") {
                     "ouvre Roblox Studio (avec une place) pour que l'appli s'y connecte".to_string()
